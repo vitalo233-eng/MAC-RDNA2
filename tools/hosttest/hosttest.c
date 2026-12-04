@@ -70,6 +70,9 @@ int surf_linear_tests(void);
 int ec_dytc_tests(void);
 int gc_pm_tests(void);
 int dcn_addr_tests(void);
+int acpi_s3_tests(void);
+int ddc_tests(void);
+int mmhub23_tests(void);
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -932,6 +935,9 @@ int main(int argc, char **argv)
     failures += ec_dytc_tests();
     failures += gc_pm_tests();
     failures += dcn_addr_tests();
+    failures += acpi_s3_tests();
+    failures += ddc_tests();
+    failures += mmhub23_tests();
     test_fuzz();
 
     if (failures) {

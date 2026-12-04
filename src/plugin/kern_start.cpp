@@ -25,6 +25,8 @@
 #include "rb_surf_linear.h"
 #include "rb_ec_dytc.h"
 #include "rb_gc_pm.h"
+#include "rb_acpi_s3.h"
+#include "rb_mmhub23.h"
 // 2pm: the generated dcn302 -> dcn312 register deny list (tools/re/dcn_denylist.py)
 #include "rb_dcn_deny.h"
 #include "rb_dcn_addr.h"
@@ -1181,6 +1183,9 @@ int rbgpu_gc_tune(uint32_t mode) {
  *      (exact Linux amd-pmf / RyzenAdj path) if BAR5 filters MP1/PMF/PSMU.
  */
 static uint64_t g_pwr_set_n = 0;
+/* Stage 6C: VCN 3.1.1 hardware video decode/encode (default-on, opt-out -rbgpunovcn). */
+static bool g_vcn_on = false;
+static volatile bool g_vcn_booted = false;
 static uint64_t g_vcn_inspect_n = 0;
 static IOPCIDevice *g_amd_nb_pci = nullptr;
 static uint32_t g_pwr_transport = 0; /* 0=unknown, 1=BAR5, 2=NB_SMN */
@@ -1442,27 +1447,61 @@ int rbgpu_vcn_inspect(void) {
     if (__atomic_exchange_n(&g_smu_live_busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
         return -2;
     }
-    rb_smu13_allow(&g_smu, RB_SMU13_ALLOW_MMPOWER);
-    int prc = rb_smu13_set_vcn_power(&g_smu, 1);
+    int prc = RB_SMU13_OK;
+    if (!g_vcn_booted) {
+        rb_smu13_allow(&g_smu, RB_SMU13_ALLOW_MMPOWER);
+        prc = rb_smu13_set_vcn_power(&g_smu, 1);
+    }
     uint32_t pwr_st = 0xFFFFFFFFu, st = 0xFFFFFFFFu, vcpu = 0xFFFFFFFFu;
     uint32_t rbc = 0xFFFFFFFFu, lmi = 0xFFFFFFFFu;
+    uint32_t dpg_pause = 0xFFFFFFFFu, scratch2 = 0xFFFFFFFFu;
+    uint32_t dec_rptr = 0xFFFFFFFFu, dec_wptr = 0xFFFFFFFFu;
+    uint32_t enc0_base = 0xFFFFFFFFu, enc0_rptr = 0xFFFFFFFFu, enc0_wptr = 0xFFFFFFFFu;
+    uint32_t enc1_base = 0xFFFFFFFFu, enc1_rptr = 0xFFFFFFFFu, enc1_wptr = 0xFFFFFFFFu;
     if (prc == RB_SMU13_OK) {
-        IODelay(200);
-        pwr_st = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_POWER_STATUS));
-        st     = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_STATUS));
-        vcpu   = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_VCPU_CNTL));
-        rbc    = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_RBC_RB_CNTL));
-        lmi    = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_LMI_STATUS));
-        /* Power VCN back down so read-only inspect doesn't leave VCLK/DCLK elevated. */
-        (void)rb_smu13_set_vcn_power(&g_smu, 0);
+        if (!g_vcn_booted) {
+            IODelay(200);
+        }
+        pwr_st    = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_POWER_STATUS));
+        dpg_pause = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_DPG_PAUSE));
+        scratch2  = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_SCRATCH2));
+        st        = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_STATUS));
+        /* Do NOT read mmUVD_VCPU_CNTL (0x156) directly: PSP protects it on VCN 3.1.1
+         * and direct MMIO reads raise an RSMU Security=Y timeout event. */
+        vcpu      = 0u;
+        rbc       = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_RBC_RB_CNTL));
+        dec_rptr  = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_RBC_RB_RPTR));
+        dec_wptr  = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_RBC_RB_WPTR));
+        enc0_base = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_RB_BASE_LO));
+        enc0_rptr = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_RB_RPTR));
+        enc0_wptr = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_RB_WPTR));
+        enc1_base = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_RB_BASE_LO2));
+        enc1_rptr = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_RB_RPTR2));
+        enc1_wptr = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_RB_WPTR2));
+        lmi       = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_LMI_STATUS));
+        /* Power VCN back down only when VCN was not booted at startup, so
+         * read-only inspect doesn't leave VCLK/DCLK elevated or kill active VCN. */
+        if (!g_vcn_booted) {
+            (void)rb_smu13_set_vcn_power(&g_smu, 0);
+        }
     }
     g_vcn_inspect_n++;
     rbgpu_diag_set_num("vcn_inspect_n",    g_vcn_inspect_n);
     rbgpu_diag_set_num("vcn_pwr_rc",       static_cast<uint64_t>(prc < 0 ? -prc : prc));
     rbgpu_diag_set_num("vcn_power_status", pwr_st);
+    rbgpu_diag_set_num("vcn_dpg_pause",    dpg_pause);
+    rbgpu_diag_set_num("vcn_scratch2",     scratch2);
     rbgpu_diag_set_num("vcn_status",       st);
     rbgpu_diag_set_num("vcn_vcpu_cntl",    vcpu);
     rbgpu_diag_set_num("vcn_rbc_cntl",     rbc);
+    rbgpu_diag_set_num("vcn_dec_rptr",     dec_rptr);
+    rbgpu_diag_set_num("vcn_dec_wptr",     dec_wptr);
+    rbgpu_diag_set_num("vcn_enc0_base",    enc0_base);
+    rbgpu_diag_set_num("vcn_enc0_rptr",    enc0_rptr);
+    rbgpu_diag_set_num("vcn_enc0_wptr",    enc0_wptr);
+    rbgpu_diag_set_num("vcn_enc1_base",    enc1_base);
+    rbgpu_diag_set_num("vcn_enc1_rptr",    enc1_rptr);
+    rbgpu_diag_set_num("vcn_enc1_wptr",    enc1_wptr);
     rbgpu_diag_set_num("vcn_lmi_status",   lmi);
     __atomic_store_n(&g_smu_live_busy, 0u, __ATOMIC_RELEASE);
     return (prc == RB_SMU13_OK) ? 0 : prc;
@@ -3836,6 +3875,48 @@ static void rbgpu_dump_gc_regs(const char *tag) {
                       "was the whole fix; if the same MAPPING_ERROR returns, the "
                       "walker wants a different alias or the TLB is stale.",
                       tag, back, (back == want) ? "TOOK" : "DID NOT TAKE");
+
+            /* Stage 6C: Mirror the exact 2em CONTEXT0 PT_BASE + aperture fix to
+             * MMHUB 2.4 (BASE_IDX 1 = 0x1A000, mmhub_2_3_0_offset.h). Without
+             * this, MMHUB VMID 0 (used by VCN0 rings at 0xFF_BFE...) keeps the
+             * unshifted fb_off (0x0FDF_x001) and raises VM Protection Fault (MM)
+             * on the very first VCN0Dec / VCN0Enc ring fetch. */
+            uint32_t mlo = g_hw.rreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_LO));
+            uint32_t mhi = g_hw.rreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_HI));
+            uint64_t mcur = (static_cast<uint64_t>(mhi) << 32) | mlo;
+            uint64_t mwant = 0;
+            int mrc = rb_mmhub23_patch_ptb(mcur, fb_off, vram_base_offset, &mwant);
+            rbgpu_diag_set_num("mmhub23_ptb_was", mcur);
+            rbgpu_diag_set_num("mmhub23_ptb_rc", static_cast<uint64_t>(mrc));
+            if (mrc == 1 || mrc == 3) {
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_HI),
+                          static_cast<uint32_t>(mwant >> 32));
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_LO),
+                          static_cast<uint32_t>(mwant));
+                /* Mirror GFXHUB AGP & SYSTEM_APERTURE ranges to MMHUB 2.4 */
+                uint32_t g_agp_top = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x16feu) * 4u);
+                uint32_t g_agp_bot = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x16ffu) * 4u);
+                uint32_t g_agp_bas = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x1700u) * 4u);
+                uint32_t g_sys_lo  = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x1701u) * 4u);
+                uint32_t g_sys_hi  = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x1702u) * 4u);
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_AGP_TOP),     g_agp_top);
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_AGP_BOT),     g_agp_bot);
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_AGP_BASE),    g_agp_bas);
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_SYS_APER_LO), g_sys_lo);
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_SYS_APER_HI), g_sys_hi);
+                /* Invalidate MMHUB 2.4 L1 TLBs + L2 cache (mmhub_v2_3.c:218) */
+                uint32_t ml2c2 = g_hw.rreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_L2_CNTL2));
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_L2_CNTL2), ml2c2 | 0x3u);
+                uint32_t mrlo = g_hw.rreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_LO));
+                uint32_t mrhi = g_hw.rreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_HI));
+                uint64_t mback = (static_cast<uint64_t>(mrhi) << 32) | mrlo;
+                rbgpu_diag_set_num("mmhub23_ptb_now", mback);
+                rbgpu_diag_set_num("mmhub23_ptb_fixed", (mback == mwant) ? 1 : 0);
+                rbgpu_log("6c/2em [%s]: MMHUB 2.4 CTX0_PTB 0x%llx -> 0x%llx (back=0x%llx, mrc=%d, sys=0x%x..0x%x)",
+                          tag, mcur, mwant, mback, mrc, g_sys_lo, g_sys_hi);
+            } else {
+                rbgpu_log("6c/2em [%s]: MMHUB 2.4 CTX0_PTB=0x%llx (mrc=%d, untouched)", tag, mcur, mrc);
+            }
         }
     }
 }
@@ -4058,10 +4139,10 @@ static uint8_t hooked_IpiSetFwEntry(void *instance, void *fw_entry) {
          * ballast. NOFW=1 compiles the whole block out. */
         extern const uint8_t  yc_ce_file[],   yc_pfp_file[],  yc_me_file[];
         extern const uint8_t  yc_mec_file[],  yc_rlc_file[],  yc_sdma_file[];
-        extern const uint8_t  yc_toc_file[];
+        extern const uint8_t  yc_toc_file[],  yc_vcn_file[];
         extern const uint32_t yc_ce_file_len,   yc_pfp_file_len,  yc_me_file_len;
         extern const uint32_t yc_mec_file_len,  yc_rlc_file_len,  yc_sdma_file_len;
-        extern const uint32_t yc_toc_file_len;
+        extern const uint32_t yc_toc_file_len,  yc_vcn_file_len;
 
         const uint8_t *yc_file = nullptr;
         uint32_t yc_file_len   = 0;
@@ -4074,6 +4155,13 @@ static uint8_t hooked_IpiSetFwEntry(void *instance, void *fw_entry) {
             case 6:  yc_file = yc_mec_file;  yc_file_len = yc_mec_file_len;  break; // MEC
             case 9:  yc_file = yc_rlc_file;  yc_file_len = yc_rlc_file_len;  break; // RLC
             case 14: yc_file = yc_sdma_file; yc_file_len = yc_sdma_file_len; break; // SDMA0
+            case 20:
+                if (g_vcn_on) {
+                    yc_file = yc_vcn_file;
+                    yc_file_len = yc_vcn_file_len;
+                    rbgpu_diag_inc("yc_vcn_swapped");
+                }
+                break; // VCN0 (Stage 6C, opt-in -rbgpuvcn)
             case 36: yc_file = yc_toc_file;  yc_file_len = yc_toc_file_len;  break; // PSP TOC
             default: break;
         }
@@ -4135,6 +4223,15 @@ static uint8_t hooked_IpiSetFwEntry(void *instance, void *fw_entry) {
         if (d[0] >= 31 && d[0] <= 35) {
             rbgpu_log("_IpiSetFwEntry TAP-SKIP id=%u (not registered)", d[0]);
             rbgpu_diag_inc("tap_skipped");
+            skip_orig = true;
+            ret = 1;
+        }
+        /* Stage 6C: Rembrandt has a single VCN 3.1.1 instance (VCN0, id=20).
+         * Skip VCN1 (id=21) so PSP 13 never tries to load a nonexistent second
+         * VCN block. */
+        if (g_vcn_on && d[0] == 21) {
+            rbgpu_log("_IpiSetFwEntry VCN1-SKIP id=21 (1-instance Rembrandt)");
+            rbgpu_diag_inc("vcn1_fw_skipped");
             skip_orig = true;
             ret = 1;
         }
@@ -4867,6 +4964,33 @@ static void hooked_hw_enableInterrupts_2gn(void *hw) {
         rbgpu_diag_set_num("gc_autotune_rc", static_cast<uint64_t>(trc < 0 ? -trc : trc));
         rbgpu_log("gc_tune: auto-applied GC 10.3.3 golden + SDMA0_GB_ADDR_CONFIG(_READ) (rc=%d)", trc);
     }
+    /* Stage 5D: auto-apply safe GC 10.3.3 3D CGCG/CGLS (CTRL_3D = 0x363f,
+     * preserving main RLC_CGCG_CGLS_CTRL = 0x0). Live-verified on Rembrandt
+     * 680M: -645 mV idle VDDGFX, ~19 W -> 7.7 W idle Socket, Metal 3 + blit
+     * 100% PASS. Opt-out via -rbgpunogcpm or live via `smupoll pm off`. */
+    if (!checkKernelArgument("-rbgpunogcpm")) {
+        int prc = rbgpu_idle_pm_set(RB_PM_OP_MGCG_3D);
+        rbgpu_diag_set_num("pm_boot_auto", prc == 0 ? 1 : 0);
+        rbgpu_diag_set_num("pm_boot_rc", static_cast<uint64_t>(prc < 0 ? -prc : prc));
+        rbgpu_log("gc_pm: auto-applied GC 10.3.3 3D CGCG/CGLS (rc=%d)", prc);
+    } else {
+        rbgpu_diag_set_num("pm_boot_auto", 0);
+    }
+}
+
+/* Stage 6D: called by RembrandtGPUPeer on kIOMessageSystemHasPoweredOn (S3 wake)
+ * to restore GC 10.3.3 golden registers, 3D clock gating, and SMU telemetry. */
+void rbgpu_on_system_wake(void) {
+    rbgpu_diag_inc("pm_s3_wakes");
+    if (!checkKernelArgument("-rbgpunogctune")) {
+        int trc = rbgpu_gc_tune(2u);
+        rbgpu_log("s3_wake: re-applied gc_tune(2) rc=%d", trc);
+    }
+    if (!checkKernelArgument("-rbgpunogcpm")) {
+        int prc = rbgpu_idle_pm_set(RB_PM_OP_MGCG_3D);
+        rbgpu_log("s3_wake: re-applied pm 3d rc=%d", prc);
+    }
+    (void)rbgpu_smu_poll_live();
 }
 
 // 2go (2026-10-16): the 2gn boot answered - `b=9 perf:E perf:R hds:E`, so
@@ -6600,11 +6724,205 @@ static bool hooked_pm4_initComputeMQD_2cd(void *pm4, uint32_t ring_type) {
 // The VCN 3.1 firmware (ativvaxy_vcn3_1.dat) is missing for 0x1681, so the VCN
 // encode channels fail their allocation. VCN is video encode/decode, not needed
 // for display/Metal bring-up. This lets the rest of the driver initialize.
+static bool (*orig_vcn2enc_alloc_2cc)(void *) = nullptr;
 static bool hooked_vcn2enc_alloc_2cc(void *ch) {
+    if (g_vcn_on && ch && orig_vcn2enc_alloc_2cc) {
+        /* Offset +0x138 holds VCN instance index (0 = VCN0, 1 = VCN1), verified
+         * in AMDVCN2EncChannel::initQueueCommandFrame (0xbe4ae2e). Rembrandt
+         * has only VCN0; let VCN0 perform real allocation, stub nonexistent VCN1. */
+        uint32_t inst = *reinterpret_cast<uint32_t *>(reinterpret_cast<uintptr_t>(ch) + 0x138);
+        if (inst == 0) {
+            rbgpu_diag_inc("vcn0_enc_alloc_calls");
+            bool ok = orig_vcn2enc_alloc_2cc(ch);
+            rbgpu_log("6c: AMDVCN2EncChannel::allocateMemoryResources(%p, VCN0) -> %d",
+                      ch, ok ? 1 : 0);
+            if (ok) {
+                rbgpu_diag_inc("vcn0_enc_alloc_ok");
+                return true;
+            }
+            rbgpu_diag_inc("vcn0_enc_alloc_fallback");
+            return true;
+        }
+        rbgpu_diag_inc("vcn1_enc_alloc_stub");
+        rbgpu_log("6c: AMDVCN2EncChannel::allocateMemoryResources(%p, inst=%u) stubbed -> true",
+                  ch, inst);
+        return true;
+    }
     rbgpu_log("2cc: AMDVCN2EncChannel::allocateMemoryResources(%p) stubbed -> true (VCN fw missing)", ch);
     return true;
 }
-static bool (*orig_vcn2enc_alloc_2cc)(void *) = nullptr;
+
+/* Stage 6C: AMDRadeonVADriver2 (VideoToolbox / AppleGVA) calls VideoContext
+ * selector 0x100 (AMDAccelVideoContext::getHWInfo, 0x118 bytes) and rejects
+ * PCI device-id 0x1681 inside VAAcceleratorInfo::identify() with err=5.
+ * Note (Rule 9): getHWInfo's own prologue has a `je rel32` at byte +3, so we
+ * DO NOT inline-route getHWInfo. Instead we route contextStart() (clean
+ * 24-byte `push rbp; mov rbp, rsp; ...` prologue) and swap the instance's
+ * IOExternalMethod table pointer at +0x10e8 to a private copy whose selector
+ * 0x100 points directly to our wrapper. Only VideoContext (type 3) is
+ * affected; Metal, OpenGL, and WindowServer never call this. Spoofing 0x1681
+ * to 0x73ff (Navi 23, single VCN 3.0 instance) matches Rembrandt's 1x VCN
+ * 3.1.1 engine (vcn0 only, no vcn1). */
+struct RbIOExternalMethod6c {
+    void     *object;
+    uint64_t  func;
+    uint64_t  adj;
+    uint64_t  flags;
+    uint64_t  count0;
+    uint64_t  count1;
+};
+static_assert(sizeof(RbIOExternalMethod6c) == 48, "IOExternalMethod must be 48 bytes");
+
+static bool     (*orig_vcn_video_ctx_start_6c)(void *)                          = nullptr;
+static IOReturn (*orig_vcn_video_get_hw_info_6c)(void *, void *)                = nullptr;
+static IOReturn (*orig_vcn_send_pm_cmd_6c)(void *, void *, void *, uint64_t, uint64_t *) = nullptr;
+static RbIOExternalMethod6c g_vcn_video_methods_6c[18];
+static volatile uint32_t    g_vcn_video_methods_ready_6c        = 0;
+static volatile uint32_t    g_vcn_pm_log_count_6c               = 0;
+
+/* Stage 6C: AMDAccelVideoContext::sendPMCommand forwards CWDDEPM video power
+ * requests to AMDGraphicsAccelerator::sendPMCommand -> AMDRadeonX6000Framebuffer
+ * ('tppt'). Because Rembrandt uses RBAMDFramebuffer.kext, m_controller is empty
+ * and sendPMCommand always returns kIOReturnError (0xe00002bc), which makes
+ * AMDRadeonVADriver2's VAVcnDecoder::setupPowerState() abort H.264/HEVC decode
+ * context creation (ctx_info.error = 0xa / "Couldn't set the stream resolution")
+ * before even touching VCN0. Synthesize a clean success reply for known CWDDEPM
+ * subcommands while SMU 13 manages real VCN power. Clean 15-byte prologue. */
+static IOReturn hooked_vcn_send_pm_cmd_6c(void *self, void *inBuf, void *outBuf,
+                                          uint64_t inSize, uint64_t *outSize) {
+    IOReturn ret = orig_vcn_send_pm_cmd_6c
+        ? orig_vcn_send_pm_cmd_6c(self, inBuf, outBuf, inSize, outSize)
+        : kIOReturnNotReady;
+    if (ret == kIOReturnSuccess || !g_vcn_on) {
+        return ret;
+    }
+    uint32_t subcmd = 0u;
+    if (inBuf && inSize >= 8u) {
+        memcpy(&subcmd, reinterpret_cast<const uint8_t *>(inBuf) + 4, sizeof(subcmd));
+    }
+    uint64_t outLen = outSize ? *outSize : 0u;
+    int handled = rb_vcn31_pm_reply(subcmd, reinterpret_cast<uint8_t *>(outBuf), outLen);
+    rbgpu_diag_set_num("vcn_pm_last_cmd", subcmd);
+    uint32_t n = __atomic_fetch_add(&g_vcn_pm_log_count_6c, 1u, __ATOMIC_RELAXED);
+    if (n < 16u) {
+        rbgpu_log("6c: sendPMCommand(subcmd=0x%08x in=%llu out=%llu orig=0x%x) -> %s",
+                  subcmd, (unsigned long long)inSize, (unsigned long long)outLen,
+                  (unsigned)ret, handled ? "OK (stubbed)" : "pass-through");
+    }
+    if (handled) {
+        rbgpu_diag_inc("vcn_pm_stubbed");
+        return kIOReturnSuccess;
+    }
+    rbgpu_diag_inc("vcn_pm_unhandled");
+    return ret;
+}
+
+static IOReturn hooked_vcn_video_get_hw_info_6c(void *self, void *hwInfo) {
+    if (!orig_vcn_video_get_hw_info_6c) {
+        return kIOReturnNotReady;
+    }
+    IOReturn ret = orig_vcn_video_get_hw_info_6c(self, hwInfo);
+    if (ret == kIOReturnSuccess && hwInfo != nullptr) {
+        auto *devId = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(hwInfo) + 4);
+        if (*devId == 0x1681u || *devId == 0x164du) {
+            *devId = 0x73ffu; /* Navi 23 (chipId=10 in AMDRadeonVADriver2): single VCN3 (vcn0) */
+            rbgpu_diag_inc("vcn_va_devid_spoofed");
+        }
+    }
+    return ret;
+}
+
+static bool hooked_vcn_video_ctx_start_6c(void *self) {
+    bool ok = orig_vcn_video_ctx_start_6c ? orig_vcn_video_ctx_start_6c(self) : false;
+    if (!ok || !g_vcn_on || !self) {
+        return ok;
+    }
+    rbgpu_diag_inc("vcn_video_ctx_calls");
+    auto **mSlot = reinterpret_cast<const RbIOExternalMethod6c **>(
+        reinterpret_cast<uint8_t *>(self) + 0x10e8);
+    const RbIOExternalMethod6c *origTbl = *mSlot;
+    /* Note: SystemKernelExtensions.kc (AMDRadeonX6000) maps in 0xffffff7f________,
+     * below core kernel 0xffffff80________, so use canonical kext floor 0xffffff00________. */
+    static constexpr uintptr_t kKextPtrFloor = 0xffffff0000000000ULL;
+    if (!origTbl || reinterpret_cast<uintptr_t>(origTbl) < kKextPtrFloor) {
+        rbgpu_diag_inc("vcn_video_ctx_badptr");
+        return ok;
+    }
+    if (origTbl == g_vcn_video_methods_6c) {
+        return ok;
+    }
+    /* Self-validate selector 0x100 entry (count0=0, count1=0x118, virtual method). */
+    if (origTbl[0].count0 != 0 || origTbl[0].count1 != 0x118 || (origTbl[0].func & 1ull) == 0) {
+        rbgpu_diag_inc("vcn_video_ctx_mismatch");
+        return ok;
+    }
+    uint32_t state = __atomic_load_n(&g_vcn_video_methods_ready_6c, __ATOMIC_ACQUIRE);
+    if (state == 0u) {
+        uint32_t expected = 0u;
+        if (__atomic_compare_exchange_n(&g_vcn_video_methods_ready_6c, &expected, 1u,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            uint64_t vtOff = origTbl[0].func - 1ull;
+            auto *vt = *reinterpret_cast<uintptr_t **>(self);
+            if (vt && reinterpret_cast<uintptr_t>(vt) >= kKextPtrFloor && vtOff < 0x2000u) {
+                auto vfn = reinterpret_cast<IOReturn (*)(void *, void *)>(vt[vtOff / sizeof(uintptr_t)]);
+                if (vfn && (!orig_vcn_video_get_hw_info_6c || vfn == orig_vcn_video_get_hw_info_6c)) {
+                    orig_vcn_video_get_hw_info_6c = vfn;
+                    memcpy(g_vcn_video_methods_6c, origTbl, sizeof(g_vcn_video_methods_6c));
+                    g_vcn_video_methods_6c[0].func =
+                        reinterpret_cast<uint64_t>(&hooked_vcn_video_get_hw_info_6c);
+                    g_vcn_video_methods_6c[0].adj = 0;
+                    __atomic_store_n(&g_vcn_video_methods_ready_6c, 2u, __ATOMIC_RELEASE);
+                    state = 2u;
+                    rbgpu_log("6c: VideoContext sMethods[0] (getHWInfo) hooked (orig=%p)",
+                              reinterpret_cast<void *>(vfn));
+                } else {
+                    __atomic_store_n(&g_vcn_video_methods_ready_6c, 3u, __ATOMIC_RELEASE);
+                    rbgpu_diag_inc("vcn_video_ctx_vfn_bad");
+                }
+            } else {
+                __atomic_store_n(&g_vcn_video_methods_ready_6c, 3u, __ATOMIC_RELEASE);
+                rbgpu_diag_inc("vcn_video_ctx_vt_bad");
+            }
+        } else {
+            while ((state = __atomic_load_n(&g_vcn_video_methods_ready_6c, __ATOMIC_ACQUIRE)) == 1u) {
+                IODelay(1);
+            }
+        }
+    }
+    if (state == 2u) {
+        *mSlot = g_vcn_video_methods_6c;
+        rbgpu_diag_inc("vcn_video_ctx_hooked");
+    }
+    return ok;
+}
+
+/* Stage 6C: Remap AMDMMHub_2_0_0::fillVMRegisters (Navi 21 mmhub_2_0_0,
+ * BASE_IDX 0, SoA) to Rembrandt MMHUB 2.4 (Linux v6.6 mmhub_2_3_0,
+ * BASE_IDX 1 = 0x1A000 dwords, AoS stride-8). Without this remap, the first
+ * MMHUB VM TLB invalidation from VMPT/SDMA0_PAGE (triggered when VCN0 maps
+ * GPU VA) polls Navi 21's wrong MMVM_INVALIDATE_ENG*_ACK address forever and
+ * stalls SDMA0. Prologue verified 100% clean (34 bytes, no branches). */
+static bool (*orig_mmhub_fill_vm_regs_6c)(void *, uint32_t *) = nullptr;
+static bool hooked_mmhub_fill_vm_regs_6c(void *self, uint32_t *out) {
+    bool ok = orig_mmhub_fill_vm_regs_6c ? orig_mmhub_fill_vm_regs_6c(self, out) : false;
+    rbgpu_diag_inc("mmhub23_fill_calls");
+    if (!ok || !out) {
+        return ok;
+    }
+    uint32_t origSeg0 = 0;
+    if (rb_mmhub23_validate_v20(out, &origSeg0)) {
+        rb_mmhub23_fill_vm_regs(out, RB_MMHUB23_SEG1_DW);
+        rbgpu_diag_set_num("mmhub23_patched", 1);
+        rbgpu_diag_set_num("mmhub23_orig_seg0", origSeg0);
+        rbgpu_log("6c: AMDMMHub_2_0_0::fillVMRegisters remapped mmhub_2_0_0(seg0=0x%x) -> mmhub_2_3_0(seg1=0x%x)",
+                  origSeg0, RB_MMHUB23_SEG1_DW);
+    } else {
+        rbgpu_diag_inc("mmhub23_mismatch");
+        rbgpu_log("6c: AMDMMHub_2_0_0::fillVMRegisters layout mismatch (w0=0x%x w1=0x%x)",
+                  out[0], out[1]);
+    }
+    return ok;
+}
 
 static bool hooked_hw_allocateMemoryResources_2cb(void *hw) {
     rbgpu_log("2cb: AMDHardware::allocateMemoryResources entered (hw=%p)", hw);
@@ -6753,6 +7071,19 @@ static bool hooked_accel_start_2cn(void *accel, void *provider) {
         return false;
     }
     if (ret) {
+        /* Stage 6C (default-on, opt-out -rbgpunovcn): advertise AMDRadeonVADriver2 /
+         * AMDVCN2 on the accelerator whenever VCN 3.1.1 bring-up is armed. */
+        if (g_vcn_on && !rbgpu_stock() && accel) {
+            IOService *svc = static_cast<IOService *>(accel);
+            if (!svc->getProperty("IODVDBundleName")) {
+                svc->setProperty("IODVDBundleName", "AMDRadeonVADriver2");
+            }
+            if (!svc->getProperty("IOGVACodec")) {
+                svc->setProperty("IOGVACodec", "AMDVCN2");
+            }
+            rbgpu_diag_set_num("vcn_gva_published", 1);
+            rbgpu_log("6c: published IODVDBundleName=AMDRadeonVADriver2 + IOGVACodec=AMDVCN2");
+        }
         /* 3fwd: the boot sentinel's success signal. The accelerator attaching
          * is what this boot exists to do, so the latch clears here - about 7 s
          * in - instead of waiting out the 60 s timer. After this a deliberate
@@ -8403,6 +8734,62 @@ done:
     }
     if (rc_out) { *rc_out = rc; }
     return result;
+}
+
+/* Stage 6D: Unconditional read-only ACPI FACP (FADT) + DSDT S3 vs S0ix probe.
+ * Runs from RembrandtGPUPeer::start() regardless of whether ATY,bin_image came
+ * from Info.plist or ACPI VFCT, using the exact same verified
+ * AppleACPIPlatformExpert table-cache dictionary (RB_ACPIVB_CACHE_OFF). */
+void rbgpu_acpi_s3_probe_6d(void) {
+    struct rb_acpi_s3_info s3i;
+    memset(&s3i, 0, sizeof(s3i));
+
+    const int major = getKernelVersion();
+    if (!rb_os_derived(major, RB_OSD_KEXTOFF)) {
+        rbgpu_diag_set_num("acpi_probe_rc", 1);
+        return;
+    }
+
+    OSDictionary *match = IOService::serviceMatching("AppleACPIPlatformExpert");
+    if (!match) {
+        rbgpu_diag_set_num("acpi_probe_rc", 2);
+        return;
+    }
+    IOService *pe = IOService::copyMatchingService(match);
+    match->release();
+    if (!pe) {
+        rbgpu_diag_set_num("acpi_probe_rc", 3);
+        return;
+    }
+
+    auto slot = reinterpret_cast<uintptr_t>(pe) + RB_ACPIVB_CACHE_OFF;
+    auto raw  = *reinterpret_cast<uintptr_t *>(slot);
+    if (raw >= 0xffffff8000000000ULL && (raw & 7u) == 0) {
+        OSDictionary *cache = OSDynamicCast(OSDictionary, reinterpret_cast<OSObject *>(raw));
+        if (cache && cache->getCount() > 0 && cache->getCount() <= 4096u) {
+            OSData *facpData = OSDynamicCast(OSData, cache->getObject("FACP"));
+            OSData *dsdtData = OSDynamicCast(OSData, cache->getObject("DSDT"));
+            const uint8_t *facpBytes = facpData ? static_cast<const uint8_t *>(facpData->getBytesNoCopy()) : nullptr;
+            const uint8_t *dsdtBytes = dsdtData ? static_cast<const uint8_t *>(dsdtData->getBytesNoCopy()) : nullptr;
+            size_t facpLen = facpData ? facpData->getLength() : 0;
+            size_t dsdtLen = dsdtData ? dsdtData->getLength() : 0;
+            rb_acpi_s3_analyze(facpBytes, facpLen, dsdtBytes, dsdtLen, &s3i);
+            rbgpu_diag_set_num("acpi_probe_rc",     0);
+            rbgpu_diag_set_num("acpi_fadt_ok",      s3i.fadt_ok);
+            rbgpu_diag_set_num("acpi_fadt_flags",   s3i.fadt_flags);
+            rbgpu_diag_set_num("acpi_s0ix",         s3i.s0ix_capable);
+            rbgpu_diag_set_num("acpi_dsdt_s3",      s3i.dsdt_has_s3);
+            rbgpu_diag_set_num("acpi_s3_supported", s3i.s3_supported);
+            rbgpu_log("6d: ACPI FADT ok=%u flags=0x%08x s0ix=%u dsdt_s3=%u -> s3_supported=%u",
+                      s3i.fadt_ok, s3i.fadt_flags, s3i.s0ix_capable,
+                      s3i.dsdt_has_s3, s3i.s3_supported);
+        } else {
+            rbgpu_diag_set_num("acpi_probe_rc", 5);
+        }
+    } else {
+        rbgpu_diag_set_num("acpi_probe_rc", 4);
+    }
+    pe->release();
 }
 
 void RGPU::installKernelLogHooks(KernelPatcher &patcher) {
@@ -13234,6 +13621,12 @@ void RGPU::init() {
     g_dal_on = checkKernelArgument("-rbgpudal");
     rbgpu_log("2ph: DAL dry run %s (records and DROPS every register write)",
               g_dal_on ? "ARMED by -rbgpudal" : "off (add -rbgpudal)");
+    /* Stage 6C: VCN 3.1.1 firmware load + VCN0 HW decode/encode (default-on,
+     * opt-out via -rbgpunovcn; automatically bypassed in stock/rescue boots). */
+    g_vcn_on = !checkKernelArgument("-rbgpunovcn");
+    rbgpu_diag_set_num("vcn_armed", g_vcn_on ? 1 : 0);
+    rbgpu_log("6c: VCN 3.1.1 bring-up %s",
+              g_vcn_on ? "ARMED (default, opt-out -rbgpunovcn)" : "off (-rbgpunovcn)");
     g_dal_pass = checkKernelArgument("-rbgpudalpass");
     char encbuf[12] = {};
     if (PE_parse_boot_argn("rbgpudalenc", encbuf, sizeof(encbuf)) && encbuf[0]) {
@@ -13450,6 +13843,297 @@ static uint64_t hooked_gc_validate_autoload_2db(void *a, void *b) {
     return r;
 }
 
+/* Stage 6C: VCN 3.1.1 firmware & power-up hooks in AMDRadeonX6800HWLibs.
+ *
+ * Apple's HWLibs already maps VCN 3.1 (0x30001) to _engine_3_0_* and requests
+ * "ativvaxy_vcn3_1.dat" via AmdTtlServices::getFirmware(), but
+ * populateFirmwareDirectory() only ships Navi 21's "ativvaxy_vcn3.dat" (3.0).
+ * Serving linux-firmware's yellow_carp_vcn.bin ($PS1 payload, 0x8c550 bytes)
+ * allows _ipi_vcn_sw_init_instance to register VCN0 (ttl_id=20 -> PSP fw 14),
+ * while powering VCN 3.1.1 via SMU 13 (PPSMC_MSG_PowerUpVcn) before HW init
+ * replaces Navi 21's disabled SMU 11 VCN ungate call.
+ *
+ * Opt-in via -rbgpuvcn; without it every hook is pure pass-through / observe. */
+struct RbTtlFwInfo {
+    void    *buf;
+    uint32_t max_size;
+    uint32_t out_size;
+};
+
+static bool    (*orig_amdtll_get_firmware)(void *, const char *, RbTtlFwInfo *) = nullptr;
+static uint8_t (*orig_ipi_vcn_sw_init_inst)(void *, void *)                     = nullptr;
+static uint8_t (*orig_ipi_vcn_hw_init_inst)(void *, void *)                     = nullptr;
+static int     (*orig_engine_3_0_dpg_secure_init)(void *)                       = nullptr;
+static int     (*orig_engine_3_0_static_init)(void *)                           = nullptr;
+static int     (*orig_engine_3_0_pause_dpg)(void *)                             = nullptr;
+static int     (*orig_nbio721_set_doorbell)(void *, void *)                     = nullptr;
+
+static int rbgpu_vcn_smu_power_up_6c(const char *tag) {
+    if (!g_smu_ctx || g_smu.dead) {
+        rbgpu_diag_inc("vcn_pwr_nosmu");
+        return -1;
+    }
+    if (__atomic_exchange_n(&g_smu_live_busy, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        return -2;
+    }
+    rb_smu13_allow(&g_smu, RB_SMU13_ALLOW_MMPOWER);
+    int rc = rb_smu13_set_vcn_power(&g_smu, 1);
+    if (rc == RB_SMU13_OK) {
+        IODelay(200);
+    }
+    __atomic_store_n(&g_smu_live_busy, 0u, __ATOMIC_RELEASE);
+    rbgpu_diag_inc("vcn_smu_pwrup_calls");
+    rbgpu_diag_set_num("vcn_smu_pwrup_rc", static_cast<uint64_t>(rc < 0 ? -rc : rc));
+    rbgpu_log("6c: SMU13 PowerUpVcn (%s) -> rc=%d", tag, rc);
+    return rc;
+}
+
+static bool hooked_AmdTtlServices_getFirmware_6c(void *this_ptr, const char *name, RbTtlFwInfo *info) {
+    rbgpu_diag_inc("ttl_getfw_calls");
+    if (g_vcn_on && name && info && info->buf &&
+        (strcmp(name, "ativvaxy_vcn3_1.dat") == 0 || strcmp(name, "ativvaxy_vcn3.dat") == 0)) {
+#if RB_FW_YC
+        extern const uint8_t  yc_vcn_file[];
+        extern const uint32_t yc_vcn_file_len;
+        uint32_t yc_off = 0, yc_size = 0;
+        int rc = rb_fwhdr_payload(yc_vcn_file, yc_vcn_file_len, &yc_off, &yc_size);
+        if (rc == RB_FWHDR_OK && yc_size <= info->max_size) {
+            memcpy(info->buf, yc_vcn_file + yc_off, yc_size);
+            info->out_size = yc_size;
+            rbgpu_diag_inc("vcn_fw_served");
+            rbgpu_diag_set_num("vcn_fw_size", yc_size);
+            rbgpu_log("6c: getFirmware(\"%s\") -> served yellow_carp_vcn.bin payload (%u bytes, max=%u)",
+                      name, yc_size, info->max_size);
+            return true;
+        }
+        rbgpu_diag_set_num("vcn_fw_refuse", static_cast<uint64_t>(rc < 0 ? -rc : 99));
+        rbgpu_log("6c: getFirmware(\"%s\") REFUSED rc=%d size=%u max=%u",
+                  name, rc, yc_size, info->max_size);
+#endif
+    }
+    return orig_amdtll_get_firmware ? orig_amdtll_get_firmware(this_ptr, name, info) : false;
+}
+
+static uint8_t hooked_ipi_vcn_sw_init_inst_6c(void *ctx, void *inst_obj) {
+    rbgpu_diag_inc("vcn_sw_init_calls");
+    uint8_t ret = orig_ipi_vcn_sw_init_inst ? orig_ipi_vcn_sw_init_inst(ctx, inst_obj) : 0;
+    rbgpu_diag_set_num("vcn_sw_init_ret", ret);
+    rbgpu_log("6c: _ipi_vcn_sw_init_instance(ctx=%p, inst=%p) -> %u", ctx, inst_obj, ret);
+    return ret;
+}
+
+static uint8_t hooked_ipi_vcn_hw_init_inst_6c(void *ctx, void *inst_obj) {
+    rbgpu_diag_inc("vcn_hw_init_calls");
+    if (g_vcn_on) {
+        (void)rbgpu_vcn_smu_power_up_6c("ipi_vcn_hw_init");
+    }
+    uint8_t ret = orig_ipi_vcn_hw_init_inst ? orig_ipi_vcn_hw_init_inst(ctx, inst_obj) : 0;
+    rbgpu_diag_set_num("vcn_hw_init_ret", ret);
+    if (g_vcn_on && g_hw.ctx && g_hw.rreg) {
+        uint32_t pwr  = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_POWER_STATUS));
+        uint32_t st   = g_hw.rreg(g_hw.ctx, rb_vcn_reg_byte_off(RB_VCN_REG_STATUS));
+        uint32_t vcpu = 0u; /* PSP-protected on VCN 3.1.1 */
+        rbgpu_diag_set_num("vcn_boot_pwr",    pwr);
+        rbgpu_diag_set_num("vcn_boot_status", st);
+        rbgpu_diag_set_num("vcn_boot_vcpu",   vcpu);
+        if (ret != 0 && st != 0xDEADBEEFu && st != 0xFFFFFFFFu) {
+            g_vcn_booted = true;
+            rbgpu_diag_set_num("vcn_booted", 1);
+        }
+        rbgpu_log("6c: _ipi_vcn_hw_init_instance -> %u (pwr=0x%08x st=0x%08x vcpu=0x%08x)",
+                  ret, pwr, st, vcpu);
+    }
+    return ret;
+}
+
+static int hooked_engine_3_0_dpg_secure_init_6c(void *ctx) {
+    rbgpu_diag_inc("vcn_dpg_init_calls");
+    if (g_vcn_on) {
+        (void)rbgpu_vcn_smu_power_up_6c("dpg_secure_init");
+        /* Ensure MMHUB 2.4 CONTEXT0 PT_BASE + apertures are synchronized right
+         * before VCN0 boots (in case AMDVMM wrote MMHUB CONTEXT0 after 2em). */
+        if (g_hw.ctx && g_hw.rreg && g_hw.wreg &&
+            g_rb_gart_mc != 0 && g_rb_2ed_fb_base != 0 && g_rb_2ed_fb_off != 0) {
+            const uint32_t kSeg0Conv = 0x1260u;
+            uint64_t fb_base = static_cast<uint64_t>(g_rb_2ed_fb_base) << 24;
+            uint64_t vbo     = static_cast<uint64_t>(g_rb_2ed_fb_off)  << 24;
+            uint64_t fb_off  = (g_rb_gart_mc >= fb_base) ? (g_rb_gart_mc - fb_base) : 0;
+            uint32_t mlo = g_hw.rreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_LO));
+            uint32_t mhi = g_hw.rreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_HI));
+            uint64_t mcur = (static_cast<uint64_t>(mhi) << 32) | mlo;
+            uint64_t mwant = 0;
+            int mrc = rb_mmhub23_patch_ptb(mcur, fb_off, vbo, &mwant);
+            rbgpu_diag_set_num("mmhub23_dpg_ptb_was", mcur);
+            rbgpu_diag_set_num("mmhub23_dpg_ptb_rc", static_cast<uint64_t>(mrc));
+            if (mrc == 1 || mrc == 3) {
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_HI),
+                          static_cast<uint32_t>(mwant >> 32));
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_LO),
+                          static_cast<uint32_t>(mwant));
+                /* Also mirror CONTEXT0 START/END/CNTL if MMHUB was zeroed */
+                if (mrc == 3) {
+                    uint32_t g_c0c = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x15fcu) * 4u);
+                    uint32_t g_slo = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x1687u) * 4u);
+                    uint32_t g_shi = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x1688u) * 4u);
+                    uint32_t g_elo = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x16a7u) * 4u);
+                    uint32_t g_ehi = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x16a8u) * 4u);
+                    g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_START_LO), g_slo);
+                    g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_START_HI), g_shi);
+                    g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_END_LO),   g_elo);
+                    g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_END_HI),   g_ehi);
+                    g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_CNTL),     g_c0c);
+                }
+                uint32_t g_agp_top = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x16feu) * 4u);
+                uint32_t g_agp_bot = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x16ffu) * 4u);
+                uint32_t g_agp_bas = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x1700u) * 4u);
+                uint32_t g_sys_lo  = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x1701u) * 4u);
+                uint32_t g_sys_hi  = g_hw.rreg(g_hw.ctx, (kSeg0Conv + 0x1702u) * 4u);
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_AGP_TOP),     g_agp_top);
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_AGP_BOT),     g_agp_bot);
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_AGP_BASE),    g_agp_bas);
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_SYS_APER_LO), g_sys_lo);
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_SYS_APER_HI), g_sys_hi);
+                uint32_t ml2c2 = g_hw.rreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_L2_CNTL2));
+                g_hw.wreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_L2_CNTL2), ml2c2 | 0x3u);
+                uint32_t mrlo = g_hw.rreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_LO));
+                uint32_t mrhi = g_hw.rreg(g_hw.ctx, rb_mmhub23_reg_byte_off(RB_MMHUB23_REG_CTX0_PTB_HI));
+                rbgpu_diag_set_num("mmhub23_dpg_ptb_now", (static_cast<uint64_t>(mrhi) << 32) | mrlo);
+                rbgpu_diag_set_num("mmhub23_ptb_fixed", 1);
+                rbgpu_log("6c/dpg: MMHUB 2.4 CTX0_PTB 0x%llx -> 0x%llx (mrc=%d)", mcur, mwant, mrc);
+            }
+        }
+        /* Patch fw_shared for VCN 3.1.1 (Yellow Carp / Rembrandt APU) per Linux
+         * v6.6 vcn_v3_0.c:229-233. Apple's HWLibs allocates fw_shared at 0x100
+         * alignment with nominal size 0x58 (missing smu_interface_info at +0x58).
+         * Bump cached size to 0x100 (within the 0x100-aligned GPU page), set
+         * AMDGPU_VCN_SMU_VERSION_INFO_FLAG (1<<11) and smu_interface_type = 1. */
+        const uint64_t kKextFloor = 0xffffff0000000000ULL;
+        if (ctx && reinterpret_cast<uint64_t>(ctx) >= kKextFloor) {
+            auto *eng = *reinterpret_cast<uint8_t **>(reinterpret_cast<uint8_t *>(ctx) + 0x10);
+            if (eng && reinterpret_cast<uint64_t>(eng) >= kKextFloor) {
+                uint32_t engFlags  = *reinterpret_cast<uint32_t *>(eng);
+                uint64_t fwshSz    = *reinterpret_cast<uint64_t *>(eng + 0x318);
+                uint32_t fwshAlign = *reinterpret_cast<uint32_t *>(eng + 0x320);
+                auto *fwsh         = *reinterpret_cast<uint8_t **>(eng + 0x338);
+                rbgpu_diag_set_num("vcn_eng_flags", engFlags);
+                rbgpu_diag_set_num("vcn_fwsh_sz",   fwshSz);
+                if (fwsh && reinterpret_cast<uint64_t>(fwsh) >= kKextFloor) {
+                    uint32_t flags0 = *reinterpret_cast<uint32_t *>(fwsh);
+                    rbgpu_diag_set_num("vcn_fwsh_flags0", flags0);
+                    if (fwshSz == 0x58u && fwshAlign >= 0x100u &&
+                        (reinterpret_cast<uint64_t>(fwsh) & 0xffu) == 0u) {
+                        *reinterpret_cast<uint64_t *>(eng + 0x318) = 0x100u;
+                        *reinterpret_cast<uint32_t *>(fwsh) = flags0 | RB_VCN_FWSH_FLAG_SMU_VER_INFO;
+                        fwsh[RB_VCN_FWSH_SMU_IF_OFF + 0] = RB_VCN_FWSH_SMU_IF_APU;
+                        fwsh[RB_VCN_FWSH_SMU_IF_OFF + 1] = 0u;
+                        fwsh[RB_VCN_FWSH_SMU_IF_OFF + 2] = 0u;
+                        fwsh[RB_VCN_FWSH_SMU_IF_OFF + 3] = 0u;
+                        rbgpu_diag_set_num("vcn_fwsh_patched", 1);
+                        rbgpu_log("6c: patched VCN 3.1.1 fw_shared: flags0 0x%x->0x%x smu_if=1 (eng_flags=0x%x)",
+                                  flags0, flags0 | RB_VCN_FWSH_FLAG_SMU_VER_INFO, engFlags);
+                    }
+                }
+            }
+        }
+    }
+    int rc = orig_engine_3_0_dpg_secure_init ? orig_engine_3_0_dpg_secure_init(ctx) : 1;
+    rbgpu_diag_set_num("vcn_dpg_init_rc", static_cast<uint64_t>(rc < 0 ? -rc : rc));
+    if (g_vcn_on && rc == 0) {
+        g_vcn_booted = true;
+        rbgpu_diag_set_num("vcn_booted", 1);
+    }
+    rbgpu_log("6c: _engine_3_0_dpg_secure_initialize -> %d", rc);
+    return rc;
+}
+
+static int hooked_engine_3_0_static_init_6c(void *ctx) {
+    rbgpu_diag_inc("vcn_static_init_calls");
+    if (g_vcn_on) {
+        (void)rbgpu_vcn_smu_power_up_6c("static_init");
+    }
+    int rc = orig_engine_3_0_static_init ? orig_engine_3_0_static_init(ctx) : 1;
+    rbgpu_diag_set_num("vcn_static_init_rc", static_cast<uint64_t>(rc < 0 ? -rc : rc));
+    if (g_vcn_on && rc == 0) {
+        g_vcn_booted = true;
+        rbgpu_diag_set_num("vcn_booted", 1);
+    }
+    rbgpu_log("6c: _engine_3_0_static_initialize -> %d", rc);
+    return rc;
+}
+
+static int hooked_engine_3_0_pause_dpg_6c(void *ctx) {
+    rbgpu_diag_inc("vcn_pause_dpg_calls");
+    int rc = orig_engine_3_0_pause_dpg ? orig_engine_3_0_pause_dpg(ctx) : 1;
+    rbgpu_diag_set_num("vcn_pause_dpg_rc", static_cast<uint64_t>(rc < 0 ? -rc : rc));
+    return rc;
+}
+
+static int hooked_nbio721_set_doorbell_6c(void *nbio, void *param) {
+    int rc = orig_nbio721_set_doorbell ? orig_nbio721_set_doorbell(nbio, param) : 1;
+    if (g_vcn_on && param) {
+        auto *p = reinterpret_cast<const uint8_t *>(param);
+        uint32_t engType = *reinterpret_cast<const uint32_t *>(p);
+        if (engType == 5u) { /* VCN0 */
+            uint64_t dbOff = *reinterpret_cast<const uint64_t *>(p + 0x08);
+            uint64_t dbSz  = *reinterpret_cast<const uint64_t *>(p + 0x10);
+            rbgpu_diag_inc("vcn_db_calls");
+            rbgpu_diag_set_num("vcn_db_off", dbOff);
+            rbgpu_diag_set_num("vcn_db_sz",  dbSz);
+            rbgpu_log("6c: _nbio7_2_1_set_doorbell_aperture_range(VCN0 off=0x%llx sz=%llu) -> %d",
+                      (unsigned long long)dbOff, (unsigned long long)dbSz, rc);
+        }
+    }
+    return rc;
+}
+
+static void rbgpu_route_vcn_6c(KernelPatcher &patcher, size_t id,
+                               mach_vm_address_t address, size_t size) {
+    KernelPatcher::RouteRequest reqs[] = {
+        KernelPatcher::RouteRequest(
+            "__ZN14AmdTtlServices11getFirmwareEPKcP10_TtlFwInfo",
+            hooked_AmdTtlServices_getFirmware_6c,
+            orig_amdtll_get_firmware
+        ),
+        KernelPatcher::RouteRequest(
+            "_ipi_vcn_sw_init_instance",
+            hooked_ipi_vcn_sw_init_inst_6c,
+            orig_ipi_vcn_sw_init_inst
+        ),
+        KernelPatcher::RouteRequest(
+            "_ipi_vcn_hw_init_instance",
+            hooked_ipi_vcn_hw_init_inst_6c,
+            orig_ipi_vcn_hw_init_inst
+        ),
+        KernelPatcher::RouteRequest(
+            "_engine_3_0_dpg_secure_initialize",
+            hooked_engine_3_0_dpg_secure_init_6c,
+            orig_engine_3_0_dpg_secure_init
+        ),
+        KernelPatcher::RouteRequest(
+            "_engine_3_0_static_initialize",
+            hooked_engine_3_0_static_init_6c,
+            orig_engine_3_0_static_init
+        ),
+        KernelPatcher::RouteRequest(
+            "_engine_3_0_pause_dpg",
+            hooked_engine_3_0_pause_dpg_6c,
+            orig_engine_3_0_pause_dpg
+        ),
+        KernelPatcher::RouteRequest(
+            "_nbio7_2_1_set_doorbell_aperture_range",
+            hooked_nbio721_set_doorbell_6c,
+            orig_nbio721_set_doorbell
+        )
+    };
+    for (size_t i = 0; i < arrsize(reqs); i++) {
+        if (patcher.routeMultiple(id, &reqs[i], 1, address, size)) {
+            rbgpu_log("HWLibs(6c): hooked %s", reqs[i].symbol);
+        } else {
+            rbgpu_log("HWLibs(6c): failed to hook %s", reqs[i].symbol);
+        }
+    }
+}
+
 void RGPU::routeTTL(KernelPatcher &patcher, size_t id, mach_vm_address_t address, size_t size) {
     KernelPatcher::RouteRequest reqs[] = {
         KernelPatcher::RouteRequest(
@@ -13544,6 +14228,7 @@ void RGPU::routeTTL(KernelPatcher &patcher, size_t id, mach_vm_address_t address
             rbgpu_log("HWLibs: failed to hook %s", reqs[i].symbol);
         }
     }
+    rbgpu_route_vcn_6c(patcher, id, address, size);
 }
 
 void RGPU::routePSPBasics(KernelPatcher &patcher, size_t id, mach_vm_address_t address, size_t size) {
@@ -18938,6 +19623,53 @@ void RGPU::processX6000(KernelPatcher &patcher, size_t id, mach_vm_address_t add
         rbgpu_log("X6000: stubbed AMDVCN2EncChannel::allocateMemoryResources (2cc)");
     } else {
         rbgpu_log("X6000: FAILED to stub AMDVCN2EncChannel::allocateMemoryResources (2cc)");
+    }
+    // Stage 6C: Hook AMDAccelVideoContext::contextStart() only when -rbgpuvcn is active,
+    // to spoof PCI device-id in selector 0x100 (getHWInfo) for AMDRadeonVADriver2.
+    if (g_vcn_on) {
+        mach_vm_address_t hwinfo_sym = patcher.solveSymbol(
+            id, "__ZN35AMDRadeonX6000_AMDAccelVideoContext9getHWInfoEP13sHardwareInfo");
+        if (hwinfo_sym) {
+            orig_vcn_video_get_hw_info_6c =
+                reinterpret_cast<IOReturn (*)(void *, void *)>(hwinfo_sym);
+        }
+        KernelPatcher::RouteRequest req_vctx(
+            "__ZN35AMDRadeonX6000_AMDAccelVideoContext12contextStartEv",
+            hooked_vcn_video_ctx_start_6c,
+            orig_vcn_video_ctx_start_6c
+        );
+        if (patcher.routeMultiple(id, &req_vctx, 1, address, size)) {
+            rbgpu_log("X6000(6c): hooked AMDAccelVideoContext::contextStart (getHWInfo=%p)",
+                      reinterpret_cast<void *>(orig_vcn_video_get_hw_info_6c));
+        } else {
+            rbgpu_log("X6000(6c): FAILED to hook AMDAccelVideoContext::contextStart");
+        }
+        KernelPatcher::RouteRequest req_vpm(
+            "__ZN35AMDRadeonX6000_AMDAccelVideoContext13sendPMCommandEPvS0_yPy",
+            hooked_vcn_send_pm_cmd_6c,
+            orig_vcn_send_pm_cmd_6c
+        );
+        if (patcher.routeMultiple(id, &req_vpm, 1, address, size)) {
+            rbgpu_log("X6000(6c): hooked AMDAccelVideoContext::sendPMCommand");
+        } else {
+            rbgpu_log("X6000(6c): FAILED to hook AMDAccelVideoContext::sendPMCommand");
+        }
+    }
+    // Stage 6C (always on): Remap Navi 21 AMDMMHub_2_1_0::fillVMRegisters
+    // (BASE_IDX 0, SoA) to Rembrandt MMHUB 2.4 (mmhub_2_3_0, BASE_IDX 1 =
+    // 0x1A000, AoS stride-8). Fixes MMHUB TLB invalidation (required by VCN0)
+    // AND MMHUB VM fault status reporting.
+    {
+        KernelPatcher::RouteRequest req_mmhub(
+            "__ZN29AMDRadeonX6000_AMDMMHub_2_1_015fillVMRegistersEP25AMD_GFX10_VM_REGS_PER_HUB",
+            hooked_mmhub_fill_vm_regs_6c,
+            orig_mmhub_fill_vm_regs_6c
+        );
+        if (patcher.routeMultiple(id, &req_mmhub, 1, address, size)) {
+            rbgpu_log("X6000(6c): hooked AMDMMHub_2_1_0::fillVMRegisters (MMHUB 2.4 remap)");
+        } else {
+            rbgpu_log("X6000(6c): FAILED to hook AMDMMHub_2_1_0::fillVMRegisters");
+        }
     }
     // 2cd: Instrument initComputeMQD to find why engine 0's powerUp fails.
     KernelPatcher::RouteRequest req_mqd(

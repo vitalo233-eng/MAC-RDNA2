@@ -545,6 +545,8 @@ void RBAMDFramebuffer::publishVBLState(void)
     if (auxEdidBytes > 0) {
         setProperty("RBFBEdid", auxEdidData, (unsigned int)auxEdidBytes);
     }
+    /* Stage 6B: External HDMI (HPD1/DDC2) & USB-C DP (HPD2/AUX2) summary. */
+    extPublish();
     setProperty("RBFBHubpOtg1", hubpOtgCtl1, 32);
     setProperty("RBFBHubpOtg2", hubpOtgCtl2, 32);
     setProperty("RBFBHubpOtg3", hubpOtgCtl3, 32);
@@ -578,9 +580,12 @@ void RBAMDFramebuffer::publishVBLState(void)
     setProperty("RBFBBlLiveCount", (uint64_t)blLiveCount, 32);
     setProperty("RBFBBlLiveReads", blLiveReads, 64);
     setProperty("RBFBBlLiveDiffs", blLiveDiffs, 64);
-    /* Stage 6A: Display Sleep / Instant Wake (DCN 3.1.2 PWRSEQ0 + IOPM). */
+    /* Stage 6A & 6D: Display Sleep / Instant Wake & opt-in S3 unlock. */
     setProperty("RBFBDispPowerArmed", dispPowerArmed);
     setProperty("RBFBDispPowerPmReg", dispPowerPmReg);
+    setProperty("RBFBS3Armed", dispS3Armed);
+    setProperty("RBFBS3Sleeps", dispS3Sleeps, 64);
+    setProperty("RBFBS3Wakes", dispS3Wakes, 64);
     setProperty("RBFBDispPowerOn", dispPowerOn);
     setProperty("RBFBDispPowerState", (uint64_t)dispPowerState, 32);
     setProperty("RBFBDispPowerBlon", dispPowerBlon);
@@ -2174,6 +2179,25 @@ IOReturn RBAMDFramebuffer::setProperties(OSObject *props)
         if (ti || tp || tl) { dptxPublish(); return kIOReturnSuccess; }
     }
 
+    /* Stage 6B: External monitor HPD + DDC/AUX EDID probe triggers. */
+    {
+        OSNumber *p = OSDynamicCast(OSNumber, dict->getObject("RBFBExtProbe"));
+        if (p) {
+            extProbeNow(p->unsigned32BitValue() != 0);
+            publishVBLState();
+            return kIOReturnSuccess;
+        }
+    }
+    {
+        OSNumber *h = OSDynamicCast(OSNumber, dict->getObject("RBFBHdmiEdidRead"));
+        if (h) {
+            const uint32_t ddcIdx = h->unsigned32BitValue();
+            if (ddcIdx >= 5u) { return kIOReturnBadArgument; }
+            const bool ok = ddcReadEdid(ddcIdx, 0u);
+            publishVBLState();
+            return ok ? kIOReturnSuccess : kIOReturnIOError;
+        }
+    }
     /* 2BC: the EDID trigger. Its own key, because an EDID read is a different
      * transaction type (I2C-over-AUX with MOT) and a shared key would make
      * "which protocol ran" unreadable afterwards. */

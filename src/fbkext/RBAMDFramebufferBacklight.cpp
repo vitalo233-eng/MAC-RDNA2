@@ -509,6 +509,9 @@ void RBAMDFramebuffer::dispPowerReset(void)
 {
     dispPowerArmed   = false;
     dispPowerPmReg   = false;
+    dispS3Armed      = false;
+    dispS3Sleeps     = 0;
+    dispS3Wakes      = 0;
     dispPowerOn      = true;
     dispPowerBlon    = true;
     dispBlonGated    = false;
@@ -530,16 +533,22 @@ void RBAMDFramebuffer::dispInitPM(void)
     if (!ownsPanel() || !dispPowerArmed || dispPowerPmReg) {
         return;
     }
-    static IOPMPowerState kRbPowerStates[3] = {
-        /* 0: Sleep (prevented until full GPU S3 resume exists) */
+    /* Default: kIOPMPreventSystemSleep keeps system S3 safely blocked while
+     * Display Sleep (Doze <-> Wake) works 100%. Opt-in -rbgpus3 (Stage 6D)
+     * removes kIOPMPreventSystemSleep for testing S3 on ACPI _S3_ systems. */
+    static IOPMPowerState kRbPowerStatesNoS3[3] = {
         { 1, kIOPMPreventSystemSleep, 0,           0,           0, 0, 0, 0, 0, 0, 0, 0 },
-        /* 1: Doze  (display sleep while system remains awake) */
         { 1, kIOPMPreventSystemSleep, 0,           IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
-        /* 2: Wake  (display active and usable) */
         { 1, IOPMDeviceUsable | kIOPMPreventSystemSleep,
              IOPMPowerOn,             IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
     };
-    const IOReturn r = registerPowerDriver(this, kRbPowerStates, 3);
+    static IOPMPowerState kRbPowerStatesS3[3] = {
+        { 1, 0,                0,           0,           0, 0, 0, 0, 0, 0, 0, 0 },
+        { 1, 0,                0,           IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { 1, IOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+    };
+    IOPMPowerState *table = dispS3Armed ? kRbPowerStatesS3 : kRbPowerStatesNoS3;
+    const IOReturn r = registerPowerDriver(this, table, 3);
     if (r == kIOReturnSuccess) {
         temporaryPowerClampOn();
         changePowerStateTo(RB_FB_PWR_DOZE);

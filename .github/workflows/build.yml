@@ -13,9 +13,9 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: 'Release tag (e.g. v1.2.0, used when publish_release=true)'
+        description: 'Release tag (e.g. v1.4.0, used when publish_release=true)'
         type: string
-        default: 'v1.2.0'
+        default: 'v1.4.0'
 
 permissions:
   contents: write
@@ -139,23 +139,41 @@ jobs:
           else
             TAG="${{ inputs.release_tag }}"
           fi
-          NOTES="Automated macOS x86_64 build of **MAC-RDNA2** (\`RembrandtGPU.kext\` RELEASE=1, \`RBAMDFramebuffer.kext\`, \`MAC-RDNA2.app\`, \`macrdna2-daemon\`, \`smupoll\`).
+          SECTION="$(awk -v tag="## ${TAG}" '
+            $0 == tag { found=1; next }
+            /^## v/ && found { exit }
+            found { print }
+          ' CHANGELOG.md 2>/dev/null || true)"
 
-          All host tests (\`make hosttest\`) and \`kmutil libraries\` verification passed.
+          {
+            echo "Automated macOS x86_64 release of **MAC-RDNA2 ${TAG}** (\`RembrandtGPU.kext\` RELEASE=1, \`RBAMDFramebuffer.kext\`, \`MAC-RDNA2.app\`, \`macrdna2-daemon\`, \`smupoll\`)."
+            echo ""
+            if [ -n "$SECTION" ]; then
+              printf '%s\n\n' "$SECTION"
+            else
+              echo "---"
+              echo ""
+            fi
+            echo "### Verification & Checksums"
+            echo ""
+            echo "All host tests (\`make hosttest\`), \`plutil -lint\`, and kext builds passed on macOS x86_64."
+            echo ""
+            echo "> **Note:** \`RembrandtGPU.kext\` ships without a board VBIOS — inject your laptop's own VFCT ROM via \`vbios_plist.py\` before copying to \`EFI/OC/Kexts/\`."
+            echo ""
+            echo '```'
+            cat stage-drv/MAC-RDNA2-Drivers/UUIDs.txt
+            echo '```'
+            echo ""
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > dist/RELEASE_NOTES.md
 
-          **Note:** \`RembrandtGPU.kext\` ships without a board VBIOS — inject your laptop's own VFCT ROM via \`vbios_plist.py\` before copying to \`EFI/OC/Kexts/\`.
-
-          \`\`\`
-          $(cat stage-drv/MAC-RDNA2-Drivers/UUIDs.txt)
-          \`\`\`
-
-          \`\`\`
-          $(cat dist/SHA256SUMS.txt)
-          \`\`\`"
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "MAC-RDNA2 $TAG" --notes-file dist/RELEASE_NOTES.md
             gh release upload "$TAG" dist/MAC-RDNA2-App-macOS.zip dist/MAC-RDNA2-Drivers-macOS.zip dist/SHA256SUMS.txt --clobber
           else
             gh release create "$TAG" dist/MAC-RDNA2-App-macOS.zip dist/MAC-RDNA2-Drivers-macOS.zip dist/SHA256SUMS.txt \
               --title "MAC-RDNA2 $TAG" \
-              --notes "$NOTES"
+              --notes-file dist/RELEASE_NOTES.md
           fi

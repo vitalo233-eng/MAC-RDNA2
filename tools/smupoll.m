@@ -540,13 +540,109 @@ int main(int argc, char **argv)
         if (kr != KERN_SUCCESS) { fprintf(stderr, "RBGPUVcnInspect failed: 0x%x\n", kr); IOObjectRelease(peer); return 1; }
         usleep(200000);
         NSDictionary *d = readDiag(peer);
-        printf("VCN 3.1.1 inspect #%ld: pwr_rc=%ld\n",
-               getNum(d, @"vcn_inspect_n", 0), getNum(d, @"vcn_pwr_rc", -1));
-        printf("  mmUVD_POWER_STATUS = 0x%08lx\n", getNum(d, @"vcn_power_status", 0));
-        printf("  mmUVD_STATUS       = 0x%08lx\n", getNum(d, @"vcn_status", 0));
-        printf("  mmUVD_VCPU_CNTL    = 0x%08lx\n", getNum(d, @"vcn_vcpu_cntl", 0));
-        printf("  mmUVD_RBC_RB_CNTL  = 0x%08lx\n", getNum(d, @"vcn_rbc_cntl", 0));
-        printf("  mmUVD_LMI_STATUS   = 0x%08lx\n", getNum(d, @"vcn_lmi_status", 0));
+        printf("VCN 3.1.1 inspect #%ld: pwr_rc=%ld  (armed=%ld fw_served=%ld booted=%ld gva=%ld enc0_ok=%ld vctx=%ld va_spoof=%ld pm_stub=%ld fwsh=%ld)\n",
+               getNum(d, @"vcn_inspect_n", 0), getNum(d, @"vcn_pwr_rc", -1),
+               getNum(d, @"vcn_armed", 0), getNum(d, @"vcn_fw_served", 0),
+               getNum(d, @"vcn_booted", 0), getNum(d, @"vcn_gva_published", 0),
+               getNum(d, @"vcn0_enc_alloc_ok", 0),
+               getNum(d, @"vcn_video_ctx_hooked", 0),
+               getNum(d, @"vcn_va_devid_spoofed", 0),
+               getNum(d, @"vcn_pm_stubbed", 0),
+               getNum(d, @"vcn_fwsh_patched", 0));
+        printf("  mmUVD_POWER_STATUS = 0x%08lx  DPG_PAUSE=0x%08lx  SCRATCH2=0x%08lx\n",
+               getNum(d, @"vcn_power_status", 0),
+               getNum(d, @"vcn_dpg_pause", 0),
+               getNum(d, @"vcn_scratch2", 0));
+        printf("  mmUVD_STATUS       = 0x%08lx  LMI_STATUS=0x%08lx  eng_flags=0x%lx  fwsh0=0x%lx\n",
+               getNum(d, @"vcn_status", 0),
+               getNum(d, @"vcn_lmi_status", 0),
+               getNum(d, @"vcn_eng_flags", 0),
+               getNum(d, @"vcn_fwsh_flags0", 0));
+        printf("  DEC  RBC_CNTL=0x%08lx  RPTR=0x%08lx  WPTR=0x%08lx\n",
+               getNum(d, @"vcn_rbc_cntl", 0),
+               getNum(d, @"vcn_dec_rptr", 0),
+               getNum(d, @"vcn_dec_wptr", 0));
+        printf("  ENC0 BASE_LO=0x%08lx   RPTR=0x%08lx  WPTR=0x%08lx\n",
+               getNum(d, @"vcn_enc0_base", 0),
+               getNum(d, @"vcn_enc0_rptr", 0),
+               getNum(d, @"vcn_enc0_wptr", 0));
+        printf("  ENC1 BASE_LO2=0x%08lx  RPTR2=0x%08lx WPTR2=0x%08lx\n",
+               getNum(d, @"vcn_enc1_base", 0),
+               getNum(d, @"vcn_enc1_rptr", 0),
+               getNum(d, @"vcn_enc1_wptr", 0));
+        printf("  DOORBELL calls=%ld off=0x%lx sz=%ld  pause_dpg=%ld (rc=%ld)  pm_last=0x%lx\n",
+               getNum(d, @"vcn_db_calls", 0),
+               getNum(d, @"vcn_db_off", 0),
+               getNum(d, @"vcn_db_sz", 0),
+               getNum(d, @"vcn_pause_dpg_calls", 0),
+               getNum(d, @"vcn_pause_dpg_rc", 0),
+               getNum(d, @"vcn_pm_last_cmd", 0));
+        printf("  MMHUB24  ptb_fixed=%ld  was=0x%lx  now=0x%lx  dpg_was=0x%lx  dpg_now=0x%lx\n",
+               getNum(d, @"mmhub23_ptb_fixed", 0),
+               getNum(d, @"mmhub23_ptb_was", 0),
+               getNum(d, @"mmhub23_ptb_now", 0),
+               getNum(d, @"mmhub23_dpg_ptb_was", 0),
+               getNum(d, @"mmhub23_dpg_ptb_now", 0));
+        IOObjectRelease(peer);
+        return 0;
+    }
+
+    if (argc >= 2 && strcmp(argv[1], "acpi") == 0) {
+        NSDictionary *d = readDiag(peer);
+        io_service_t fb = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RBAMDFramebuffer"));
+        long s3Armed = 0, fbSleeps = 0, fbWakes = 0;
+        if (fb) {
+            CFTypeRef v;
+            if ((v = IORegistryEntryCreateCFProperty(fb, CFSTR("RBFBS3Armed"), kCFAllocatorDefault, 0))) {
+                if (CFGetTypeID(v) == CFBooleanGetTypeID()) s3Armed = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
+                CFRelease(v);
+            }
+            if ((v = IORegistryEntryCreateCFProperty(fb, CFSTR("RBFBS3Sleeps"), kCFAllocatorDefault, 0))) {
+                if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberLongType, &fbSleeps);
+                CFRelease(v);
+            }
+            if ((v = IORegistryEntryCreateCFProperty(fb, CFSTR("RBFBS3Wakes"), kCFAllocatorDefault, 0))) {
+                if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberLongType, &fbWakes);
+                CFRelease(v);
+            }
+            IOObjectRelease(fb);
+        }
+        printf("ACPI Sleep Capability (Stage 6D):\n");
+        printf("  FACP ok=%ld  flags=0x%08lx  LOW_POWER_S0_IDLE(S0ix)=%ld\n",
+               getNum(d, @"acpi_fadt_ok", 0), getNum(d, @"acpi_fadt_flags", 0), getNum(d, @"acpi_s0ix", 0));
+        printf("  DSDT _S3_=%ld  ->  S3 supported=%ld\n",
+               getNum(d, @"acpi_dsdt_s3", 0), getNum(d, @"acpi_s3_supported", 0));
+        printf("  Boot PM auto=%ld (rc=%ld)  RBFBS3Armed=%ld  Peer S3 sleeps=%ld wakes=%ld  FB sleeps=%ld wakes=%ld\n",
+               getNum(d, @"pm_boot_auto", 0), getNum(d, @"pm_boot_rc", -1), s3Armed,
+               getNum(d, @"pm_s3_sleeps", 0), getNum(d, @"pm_s3_wakes", 0), fbSleeps, fbWakes);
+        IOObjectRelease(peer);
+        return 0;
+    }
+
+    if (argc >= 2 && strcmp(argv[1], "ext") == 0) {
+        io_service_t fb = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RBAMDFramebuffer"));
+        if (!fb) { fprintf(stderr, "RBAMDFramebuffer not found\n"); IOObjectRelease(peer); return 1; }
+        (void)IORegistryEntrySetCFProperties(fb, (__bridge CFDictionaryRef)@{ @"RBFBExtProbe": @1 });
+        usleep(120000);
+        CFMutableDictionaryRef props = NULL;
+        IORegistryEntryCreateCFProperties(fb, &props, kCFAllocatorDefault, 0);
+        NSDictionary *fd = CFBridgingRelease(props);
+        long mask = [fd[@"RBFBExtHpdMask"] longValue];
+        long hdmi = [fd[@"RBFBExtHdmiConnected"] longValue];
+        long dp   = [fd[@"RBFBExtDpConnected"] longValue];
+        long ok   = [fd[@"RBFBExtEdidValid"] longValue];
+        long w    = [fd[@"RBFBExtPrefWidth"] longValue];
+        long h    = [fd[@"RBFBExtPrefHeight"] longValue];
+        long hz   = [fd[@"RBFBExtPrefHzMilli"] longValue];
+        long ref  = [fd[@"RBFBDdcRefuse"] longValue];
+        NSString *mfg  = [fd[@"RBFBExtMfg"] isKindOfClass:[NSString class]] ? fd[@"RBFBExtMfg"] : @"";
+        NSString *name = [fd[@"RBFBExtMonitorName"] isKindOfClass:[NSString class]] ? fd[@"RBFBExtMonitorName"] : @"";
+        printf("External Display Ports (DCN 3.1.2 Stage 6B):\n");
+        printf("  HPD mask=0x%lx  HDMI(HPD1/DDC2)=%s  USB-C DP(HPD2/AUX2)=%s\n",
+               mask, hdmi ? "CONNECTED" : "disconnected", dp ? "CONNECTED" : "disconnected");
+        printf("  EDID valid=%ld  ddc_refuse=%ld  mfg=%s  name=%s  mode=%ldx%ld @ %.3f Hz\n",
+               ok, ref, mfg.UTF8String, name.UTF8String, w, h, hz / 1000.0);
+        IOObjectRelease(fb);
         IOObjectRelease(peer);
         return 0;
     }

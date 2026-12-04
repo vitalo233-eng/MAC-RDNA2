@@ -106,6 +106,32 @@ struct GPUSnapshot: Sendable {
     var vcnPowerStatus: UInt32 = 0
     var vcnStatus: UInt32 = 0
     var vcnVcpuCntl: UInt32 = 0
+    var vcnArmed: Bool = false
+    var vcnFwServed: Int = 0
+    var vcnBooted: Bool = false
+    var vcnGvaPublished: Bool = false
+    var vcnPmStubbed: Int = 0
+    var mmhub23PtbFixed: Bool = false
+
+    // Stage 6D: ACPI S3 vs S0ix hardware truth & S3 unlock state
+    var acpiFadtOk: Bool = false
+    var acpiFadtFlags: UInt32 = 0
+    var acpiS0ix: Bool = false
+    var acpiDsdtS3: Bool = false
+    var acpiS3Supported: Bool = false
+    var pmBootAuto: Bool = false
+    var s3Armed: Bool = false
+
+    // Stage 6B: External HDMI (HPD1/DDC2) & USB-C DP (HPD2/AUX2) detection
+    var extHpdMask: Int = 0
+    var extHdmi: Bool = false
+    var extDp: Bool = false
+    var extEdidValid: Bool = false
+    var extPortType: Int = 0
+    var extPrefW: Int = 0
+    var extPrefH: Int = 0
+    var extPrefHzMilli: Int = 0
+    var extMonitorName: String = ""
 
     // Stage 5A: Lenovo EC VPC0/DYTC thermal profile (on-demand only, never polled)
     var ecPresent: Bool = false
@@ -323,6 +349,30 @@ struct GPUSnapshot: Sendable {
         s.vcnPowerStatus = UInt32(truncatingIfNeeded: num("vcn_power_status"))
         s.vcnStatus = UInt32(truncatingIfNeeded: num("vcn_status"))
         s.vcnVcpuCntl = UInt32(truncatingIfNeeded: num("vcn_vcpu_cntl"))
+        s.vcnArmed = num("vcn_armed") != 0
+        s.vcnFwServed = num("vcn_fw_served")
+        s.vcnBooted = num("vcn_booted") != 0
+        s.vcnGvaPublished = num("vcn_gva_published") != 0
+        s.vcnPmStubbed = num("vcn_pm_stubbed")
+        s.mmhub23PtbFixed = num("mmhub23_ptb_fixed") != 0
+
+        s.acpiFadtOk = num("acpi_fadt_ok") != 0
+        s.acpiFadtFlags = UInt32(truncatingIfNeeded: num("acpi_fadt_flags"))
+        s.acpiS0ix = num("acpi_s0ix") != 0
+        s.acpiDsdtS3 = num("acpi_dsdt_s3") != 0
+        s.acpiS3Supported = num("acpi_s3_supported") != 0
+        s.pmBootAuto = num("pm_boot_auto") != 0
+        s.s3Armed = num("s3_armed") != 0
+
+        s.extHpdMask = num("ext_hpd_mask")
+        s.extHdmi = num("ext_hdmi") != 0
+        s.extDp = num("ext_dp") != 0
+        s.extEdidValid = num("ext_edid_valid") != 0
+        s.extPortType = num("ext_port_type")
+        s.extPrefW = num("ext_pref_w")
+        s.extPrefH = num("ext_pref_h")
+        s.extPrefHzMilli = num("ext_pref_hz_mhz")
+        s.extMonitorName = (obj["ext_monitor_name"] as? String) ?? ""
 
         s.ecPresent = num("ec_present") != 0
         s.ecDytcOk = num("ec_dytc_ok") != 0
@@ -688,11 +738,16 @@ final class GPUModel: ObservableObject {
 
     func setPmMode(_ mode: Int) {
         guard mode >= 0 && mode <= 2 else { return }
+        UserDefaults.standard.set(mode, forKey: "savedPmMode")
         sendCommand("PM_MODE \(mode)", showBusy: true)
     }
 
     func setDispPowerArmed(_ on: Bool) {
         sendCommand("DISP_POWER_ARMED \(on ? 1 : 0)", showBusy: true)
+    }
+
+    func probeExtDisplay() {
+        sendCommand("EXT_PROBE", showBusy: true)
     }
 
     func applyPresetQuiet() {
@@ -807,6 +862,10 @@ final class GPUModel: ObservableObject {
         if ud.object(forKey: "savedKickBurst") != nil {
             let b = ud.integer(forKey: "savedKickBurst")
             if b >= 1 && b <= 8 { cmds.append("BURST \(b)") }
+        }
+        if ud.object(forKey: "savedPmMode") != nil {
+            let pm = ud.integer(forKey: "savedPmMode")
+            if pm >= 0 && pm <= 2 && pm != snap.pmMode { cmds.append("PM_MODE \(pm)") }
         }
         if cmds.isEmpty { pollNow() } else { runSequence(cmds) }
     }
@@ -1418,14 +1477,21 @@ struct MainWindowView: View {
                     Text(model.t("VCN 3.1.1 (видео)", "VCN 3.1.1 (Video)"))
                         .font(.system(size: 11.5))
                     Spacer()
-                    if model.snap.vcnInspectN > 0 {
-                        let alive = model.snap.vcnPwrRc == 0 && model.snap.vcnStatus != 0 && model.snap.vcnStatus != 0xFFFFFFFF
+                    if model.snap.vcnBooted {
+                        optPill(model.t("H.264/HEVC HW", "H.264/HEVC HW"), active: true)
+                    } else if model.snap.vcnArmed && model.snap.vcnFwServed > 0 && model.snap.vcnGvaPublished {
+                        optPill(model.t("Готов (HW)", "Ready (HW)"), active: true)
+                    } else if model.snap.vcnInspectN > 0 {
+                        let alive = model.snap.vcnPwrRc == 0 && model.snap.vcnStatus != 0 &&
+                                    model.snap.vcnStatus != 0xFFFFFFFF && model.snap.vcnStatus != 0xDEADBEEF
                         optPill(
-                            alive ? "FW OK" : String(format: "st=0x%x", model.snap.vcnStatus),
+                            alive ? "FW OK" : String(format: "pwr=0x%x", model.snap.vcnPowerStatus),
                             active: alive
                         )
                     } else {
-                        Text(model.snap.hevcArmed ? model.t("HEVC флаг", "HEVC Flag") : model.t("Не проверено", "Not probed"))
+                        Text(model.snap.vcnArmed
+                             ? model.t("Ожидание", "Armed")
+                             : model.t("Откл (-rbgpunovcn)", "Off (-rbgpunovcn)"))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
@@ -1624,6 +1690,36 @@ struct MainWindowView: View {
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                Divider().opacity(0.4)
+
+                HStack(spacing: 6) {
+                    Text(model.t("Внешние порты:", "External Ports:"))
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("HDMI \(model.snap.extHdmi ? "ON" : "—") · DP \(model.snap.extDp ? "ON" : "—")")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle((model.snap.extHdmi || model.snap.extDp) ? .green : .secondary)
+                    if model.snap.extEdidValid && model.snap.extPrefW > 0 {
+                        let hz = Double(model.snap.extPrefHzMilli) / 1000.0
+                        let lbl = model.snap.extMonitorName.isEmpty
+                            ? String(format: "%dx%d@%.0fHz", model.snap.extPrefW, model.snap.extPrefH, hz)
+                            : String(format: "%@ (%dx%d@%.0fHz)", model.snap.extMonitorName, model.snap.extPrefW, model.snap.extPrefH, hz)
+                        Text(lbl)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    if model.snap.acpiFadtOk {
+                        Text(model.snap.acpiS3Supported ? "ACPI S3" : (model.snap.acpiS0ix ? "S0ix" : "No S3"))
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                    }
+                    Button(model.t("Опрос", "Probe")) { model.probeExtDisplay() }
+                        .controlSize(.mini)
+                        .disabled(model.busy || !model.connected)
                 }
             }
             .disabled(model.busy || !model.connected || !model.snap.fbFound)

@@ -87,14 +87,64 @@ static inline uint32_t rb_gc_rmw(uint32_t cur, uint32_t mask, uint32_t val)
  * Offsets verified against Linux v6.6 vcn_3_0_0_offset.h. Read-only probe. */
 #define RB_VCN_SEG1_DW                  0x7e00u
 #define RB_VCN_REG_POWER_STATUS         0x0004u /* mmUVD_POWER_STATUS */
+#define RB_VCN_REG_DPG_PAUSE            0x0014u /* mmUVD_DPG_PAUSE */
+#define RB_VCN_REG_SCRATCH2             0x0016u /* mmUVD_SCRATCH2 */
 #define RB_VCN_REG_STATUS               0x0080u /* mmUVD_STATUS */
-#define RB_VCN_REG_VCPU_CNTL            0x0156u /* mmUVD_VCPU_CNTL */
-#define RB_VCN_REG_RBC_RB_CNTL          0x02deu /* mmUVD_RBC_RB_CNTL */
+#define RB_VCN_REG_RB_BASE_LO           0x00aau /* mmUVD_RB_BASE_LO  (Enc GPQ) */
+#define RB_VCN_REG_RB_RPTR              0x00adu /* mmUVD_RB_RPTR */
+#define RB_VCN_REG_RB_WPTR              0x00aeu /* mmUVD_RB_WPTR */
+#define RB_VCN_REG_RB_BASE_LO2          0x00afu /* mmUVD_RB_BASE_LO2 (Enc LLQ) */
+#define RB_VCN_REG_RB_RPTR2             0x00b2u /* mmUVD_RB_RPTR2 */
+#define RB_VCN_REG_RB_WPTR2             0x00b3u /* mmUVD_RB_WPTR2 */
+#define RB_VCN_REG_VCPU_CNTL            0x0156u /* mmUVD_VCPU_CNTL (PSP-protected!) */
+#define RB_VCN_REG_RBC_RB_CNTL          0x02deu /* mmUVD_RBC_RB_CNTL (Dec ring) */
+#define RB_VCN_REG_RBC_RB_RPTR          0x02e0u /* mmUVD_RBC_RB_RPTR */
+#define RB_VCN_REG_RBC_RB_WPTR          0x02e1u /* mmUVD_RBC_RB_WPTR */
 #define RB_VCN_REG_LMI_STATUS           0x04a9u /* mmUVD_LMI_STATUS */
+
+/* Linux v6.6 amdgpu_vcn.h / vcn_v3_0.c fw_shared APU SMU 13 interface flag:
+ * VCN 3.1.1 (Yellow Carp / Rembrandt) requires AMDGPU_VCN_SMU_VERSION_INFO_FLAG
+ * (bit 11) and smu_interface_info.smu_interface_type = 1 (APU) at offset 0x58. */
+#define RB_VCN_FWSH_FLAG_SMU_VER_INFO   (1u << 11)
+#define RB_VCN_FWSH_SMU_IF_OFF          0x58u
+#define RB_VCN_FWSH_SMU_IF_APU          1u
+
+/* CWDDEPM subcommands issued by AMDRadeonVADriver2 over VideoContext selector
+ * 0x102 (AMDAccelVideoContext::sendPMCommand). Without AMDRadeonX6000Framebuffer
+ * attached, AMDGraphicsAccelerator::sendPMCommand returns kIOReturnError. */
+#define RB_VCN_PM_SUBCMD_QUERY_CAP      0x00c00001u
+#define RB_VCN_PM_SUBCMD_NOTIFY_CTX     0x00c00034u
+#define RB_VCN_PM_SUBCMD_SETUP_STATE    0x00c00053u
 
 static inline uint32_t rb_vcn_reg_byte_off(uint32_t reg_dw)
 {
     return (RB_VCN_SEG1_DW + reg_dw) * 4u;
+}
+
+/* Synthesize a clean success reply for AMDRadeonVADriver2 sendPMCommand when
+ * Apple's framebuffer PowerPlay bridge ('tppt') is absent on RBAMDFramebuffer.
+ * Returns 1 if the subcmd was handled, 0 otherwise. */
+static inline int rb_vcn31_pm_reply(uint32_t subcmd, uint8_t *out, uint64_t out_len)
+{
+    if (out && out_len > 0u) {
+        uint64_t n = out_len > 256u ? 256u : out_len;
+        for (uint64_t i = 0; i < n; i++) {
+            out[i] = 0u;
+        }
+    }
+    if (subcmd == RB_VCN_PM_SUBCMD_QUERY_CAP) {
+        if (out && out_len >= 8u) {
+            out[4] = 1u; /* non-zero cap/support dword at +0x04 */
+        }
+        return 1;
+    }
+    if (subcmd == RB_VCN_PM_SUBCMD_SETUP_STATE ||
+        subcmd == RB_VCN_PM_SUBCMD_NOTIFY_CTX) {
+        /* SETUP_STATE checks ret == 0 && *(uint32_t *)(out + 0x10) == 0.
+         * NOTIFY_CTX checks ret == 0 (no output buffer). */
+        return 1;
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

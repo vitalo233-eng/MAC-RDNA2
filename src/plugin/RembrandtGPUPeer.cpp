@@ -1,6 +1,8 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <Headers/kern_util.hpp>
 #include <mach/mach_time.h>
@@ -1177,7 +1179,7 @@ bool RembrandtGPUPeer::start(IOService *provider) {
     // hardware HEVC encoder - `vcpSupportsHEVCEncoder`, consumed by
     // -[VCVideoRuleCollectionsScreenSecondaryMac setupHEVCRules]. Every link
     // from here to that is NAMED and only this one is measured (rule 45).
-    if (checkKernelArgument("-rbgpuhevc")) {
+    if (checkKernelArgument("-rbgpuhevc") || checkKernelArgument("-rbgpuvcn")) {
         // The pre-state is part of the result: a future OS that supplies these
         // itself must be distinguishable from our write (rule 20 - publish
         // `changed` beside `applied`), and "absent" must not read the same as
@@ -1236,11 +1238,43 @@ bool RembrandtGPUPeer::start(IOService *provider) {
     // than trusting one early sample.
     rbgpu_vblp_start(this);   // 2ox: the owner - IOEventSource::init refuses NULL
 
+    /* Stage 6D: unconditional read-only ACPI FACP/DSDT S3 vs S0ix capability
+     * probe + system sleep/wake interest so any real S3 wake cleanly restores
+     * GC 10.3.3 golden settings, 3D clock gating, and SMU13. */
+    {
+        extern void rbgpu_acpi_s3_probe_6d(void);
+        rbgpu_acpi_s3_probe_6d();
+    }
+    sleepWakeNotifier = registerPrioritySleepWakeInterest(sleepWakeHandler, this, nullptr);
+    rbgpu_diag_set_num("pm_s3_notifier", sleepWakeNotifier ? 1 : 0);
+
     scheduleRefreshDiag();
     return true;
 }
 
+IOReturn RembrandtGPUPeer::sleepWakeHandler(void *target, void * /*refCon*/,
+                                            UInt32 messageType,
+                                            IOService * /*provider*/,
+                                            void * /*messageArgument*/,
+                                            vm_size_t /*argSize*/) {
+    auto *self = static_cast<RembrandtGPUPeer *>(target);
+    if (messageType == kIOMessageSystemWillSleep) {
+        rbgpu_diag_inc("pm_s3_sleeps");
+        rbgpu_log("6d: kIOMessageSystemWillSleep received");
+        if (self) { self->refreshDiagSoon(); }
+    } else if (messageType == kIOMessageSystemHasPoweredOn) {
+        rbgpu_log("6d: kIOMessageSystemHasPoweredOn received -> restoring GC/PM state");
+        rbgpu_on_system_wake();
+        if (self) { self->refreshDiagSoon(); }
+    }
+    return kIOReturnSuccess;
+}
+
 void RembrandtGPUPeer::stop(IOService *provider) {
+    if (sleepWakeNotifier) {
+        sleepWakeNotifier->remove();
+        sleepWakeNotifier = nullptr;
+    }
     if (g_peer == this) {
         g_peer = nullptr;
     }

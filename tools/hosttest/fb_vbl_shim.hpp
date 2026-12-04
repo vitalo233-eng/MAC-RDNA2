@@ -245,6 +245,9 @@ public:
     uint64_t blLiveDiffs=0;       /* 2zi */
     bool     dispPowerArmed=false;
     bool     dispPowerPmReg=false;
+    bool     dispS3Armed=false;
+    uint64_t dispS3Sleeps=0;
+    uint64_t dispS3Wakes=0;
     bool     dispPowerOn=true;
     bool     dispPowerBlon=true;
     bool     dispBlonGated=false;
@@ -366,6 +369,7 @@ public:
     uint32_t auxEnMask=0, auxMatchMask=0;
     uint32_t otgLive[4]={0,0,0,0};
     void auxSample(void) {}
+    void extPublish(void) {}
     /* 2C0: the RDPCSTX PHY survey. Mirrored here because
      * RBAMDFramebufferVBL.cpp compiles into the hosttest and publishes
      * these - the 2B1 lesson, which cost three separate build breaks in one

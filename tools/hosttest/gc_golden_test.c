@@ -50,7 +50,40 @@ int gc_golden_tests(void)
         }
     }
 
-    printf("gc_golden: 18 Linux v6.6 GC 10.3.3 golden regs + SDMA0_GB_ADDR_CONFIG%s\n",
+    /* VCN 3.1.1 register offsets and sendPMCommand synthetic reply helper */
+    if (rb_vcn_reg_byte_off(RB_VCN_REG_DPG_PAUSE) != (0x7e00u + 0x0014u) * 4u ||
+        rb_vcn_reg_byte_off(RB_VCN_REG_RBC_RB_RPTR) != (0x7e00u + 0x02e0u) * 4u ||
+        rb_vcn_reg_byte_off(RB_VCN_REG_RBC_RB_WPTR) != (0x7e00u + 0x02e1u) * 4u ||
+        rb_vcn_reg_byte_off(RB_VCN_REG_RB_RPTR2) != (0x7e00u + 0x00b2u) * 4u ||
+        rb_vcn_reg_byte_off(RB_VCN_REG_RB_WPTR2) != (0x7e00u + 0x00b3u) * 4u) {
+        printf("FAIL VCN 3.1.1 reg byte offsets\n");
+        bad++;
+    }
+    {
+        uint8_t buf[0x48];
+        memset(buf, 0xaa, sizeof(buf));
+        if (rb_vcn31_pm_reply(RB_VCN_PM_SUBCMD_SETUP_STATE, buf, sizeof(buf)) != 1 ||
+            buf[0x10] != 0 || buf[0x13] != 0) {
+            printf("FAIL rb_vcn31_pm_reply SETUP_STATE\n");
+            bad++;
+        }
+        memset(buf, 0xaa, sizeof(buf));
+        if (rb_vcn31_pm_reply(RB_VCN_PM_SUBCMD_QUERY_CAP, buf, 0x14) != 1 ||
+            buf[4] != 1 || buf[0] != 0) {
+            printf("FAIL rb_vcn31_pm_reply QUERY_CAP\n");
+            bad++;
+        }
+        if (rb_vcn31_pm_reply(RB_VCN_PM_SUBCMD_NOTIFY_CTX, NULL, 0) != 1) {
+            printf("FAIL rb_vcn31_pm_reply NOTIFY_CTX\n");
+            bad++;
+        }
+        if (rb_vcn31_pm_reply(0xdeadbeefu, buf, 8) != 0) {
+            printf("FAIL rb_vcn31_pm_reply unknown subcmd\n");
+            bad++;
+        }
+    }
+
+    printf("gc_golden: 18 Linux v6.6 GC 10.3.3 golden regs + SDMA0_GB_ADDR_CONFIG + VCN 3.1.1%s\n",
            bad ? " FAILED" : ": passed");
     return bad;
 }

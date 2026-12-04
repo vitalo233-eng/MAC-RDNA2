@@ -515,6 +515,9 @@ bool RBAMDFramebuffer::start(IOService *provider)
     curArmed = !argOn("-rbgpunohwcursor");
     dispPowerReset();
     dispPowerArmed = !argOn("-rbgpunofbdisppwr");
+    dispS3Armed    = argOn("-rbgpus3");
+    ddcReset();
+    ddcArmed       = argOn("-rbgpufbhdmi");
     hubpMax = 0;
     hubpRejectAddr = 0;
     hubpRejectWhy = 0;
@@ -1965,9 +1968,15 @@ IOReturn RBAMDFramebuffer::setAttribute(IOSelect attribute, uintptr_t value)
 {
     if ((attribute == kIOPowerStateAttribute ||
          attribute == kIODriverPowerAttribute) && dispPowerArmed) {
+        const uint32_t prevState = dispPowerState;
         dispPowerCalls++;
         dispPowerLast  = (uint32_t)value;
         dispPowerState = (uint32_t)value;
+        if (value == RB_FB_PWR_SLEEP && prevState != RB_FB_PWR_SLEEP) {
+            dispS3Sleeps++;
+        } else if (value == RB_FB_PWR_WAKE && prevState == RB_FB_PWR_SLEEP) {
+            dispS3Wakes++;
+        }
         (void)dispSetPower(rb_disp_power_is_on(value) != 0);
         return kIOReturnSuccess;
     }

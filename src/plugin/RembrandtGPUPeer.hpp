@@ -96,6 +96,9 @@ extern volatile uint32_t g_rb_peer_ret1B;
 // mode enumeration, and boot 135 reported vblp_solved 1 with vblp_armed 0.
 // Declared here because this header is the one both files already include.
 bool rbgpu_vblp_start(OSObject *owner);
+/* Stage 6D: called on system wake (kIOMessageSystemHasPoweredOn) to re-apply
+ * GC 10.3.3 golden settings, 3D clock gating, and refresh SMU 13 telemetry. */
+void rbgpu_on_system_wake(void);
 
 class RembrandtGPUPeer : public IOService {
     OSDeclareDefaultStructors(RembrandtGPUPeer)
@@ -103,12 +106,16 @@ class RembrandtGPUPeer : public IOService {
 private:
     IOPCIDevice     *pciDevice{nullptr};
     IOService       *accelerator{nullptr};
+    IONotifier      *sleepWakeNotifier{nullptr};
     const OSSymbol  *symSpecialAMDKey{nullptr};
     thread_call_t    postRegisterCall{nullptr};
     thread_call_t    refreshDiagCall{nullptr};
 
     static void postRegisterAction(thread_call_param_t param0, thread_call_param_t param1);
     static void refreshDiagAction(thread_call_param_t param0, thread_call_param_t param1);
+    static IOReturn sleepWakeHandler(void *target, void *refCon, UInt32 messageType,
+                                     IOService *provider, void *messageArgument,
+                                     vm_size_t argSize);
 
     /* 2CB: the Metal name, published on `pciDevice` (IGPU@0) because that is
      * the accelerator's single IOService parent and the only node

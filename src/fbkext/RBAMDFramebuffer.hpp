@@ -700,6 +700,9 @@ private:
      * BL_PWM zero-duty + PANEL_BLON override; PANEL_DIGON & OTG0 untouched). */
     bool               dispPowerArmed;
     bool               dispPowerPmReg;
+    bool               dispS3Armed;      /* Stage 6D: opt-in -rbgpus3 */
+    uint64_t           dispS3Sleeps;
+    uint64_t           dispS3Wakes;
     bool               dispPowerOn;
     bool               dispPowerBlon;
     bool               dispBlonGated;
@@ -1448,6 +1451,34 @@ private:
                      uint32_t *replyOut, uint32_t *gotOut);
     unsigned auxEngineFor(uint32_t hpd);
     bool auxEdidRead(uint32_t hpd, uint32_t block);
+
+    /* Stage 6B: DCN 3.1.2 HW I2C / DDC engine & external monitor detection
+     * (RBAMDFramebufferDDC.cpp). */
+    bool               ddcArmed;
+    uint64_t           ddcAttempts;
+    uint64_t           ddcOks;
+    uint32_t           ddcRefuse;
+    uint32_t           ddcLastStatus;
+    uint32_t           ddcLastIdx;
+    uint32_t           ddcEdidBytes;
+    bool               ddcEdidValid;
+    uint8_t            ddcEdidData[128];
+    uint32_t           extHpdMask;
+    uint32_t           extLastHpdMask;
+    uint32_t           extPortType;      /* 0=none, 1=HDMI, 2=DP */
+    uint32_t           extPrefW;
+    uint32_t           extPrefH;
+    uint32_t           extPrefHzMilli;
+    uint32_t           extPixKhz;
+    char               extMfg[4];
+    char               extName[14];
+    void               ddcReset(void);
+    bool               ddcReadChunk(uint32_t ddcIdx, uint8_t addr7,
+                                    uint8_t regOff, uint8_t *dst,
+                                    uint32_t chunkLen);
+    bool               ddcReadEdid(uint32_t ddcIdx, uint32_t block);
+    void               extProbeNow(bool allowBusRead);
+    void               extPublish(void);
     bool blSetup(void);
     void blTeardown(void);
     /* 2y0: lives in RBAMDBacklightParams.cpp beside the class it creates. */

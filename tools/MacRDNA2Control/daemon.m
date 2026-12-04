@@ -9,6 +9,7 @@
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -111,6 +112,11 @@ static NSDictionary *collectSnapshot(io_service_t peer, io_service_t fb)
             @"pwr_set_rc", @"pwr_applied_mask", @"pwr_eff_spl_mw", @"pwr_eff_sppt_mw",
             @"pwr_eff_fppt_mw", @"pwr_eff_tctl_c",
             @"vcn_inspect_n", @"vcn_pwr_rc", @"vcn_power_status", @"vcn_status", @"vcn_vcpu_cntl",
+            @"vcn_armed", @"vcn_fw_served", @"vcn_booted", @"vcn_boot_status", @"vcn_boot_vcpu",
+            @"vcn_gva_published", @"vcn0_enc_alloc_ok",
+            @"vcn_pm_stubbed", @"vcn_va_devid_spoofed", @"mmhub23_ptb_fixed",
+            @"acpi_fadt_ok", @"acpi_fadt_flags", @"acpi_s0ix", @"acpi_dsdt_s3", @"acpi_s3_supported",
+            @"pm_boot_auto", @"pm_s3_sleeps", @"pm_s3_wakes",
             @"ec_probe_n", @"ec_present", @"ec_methods_mask", @"ec_dytc_ok",
             @"ec_dytc_rev", @"ec_dytc_subrev", @"ec_dytc_func", @"ec_dytc_mode",
             @"ec_profile", @"ec_set_n", @"ec_set_rc",
@@ -152,6 +158,21 @@ static NSDictionary *collectSnapshot(io_service_t peer, io_service_t fb)
         r[@"disp_pwr_ons"]    = @(fbNum(fb, CFSTR("RBFBDispPowerOns"), 0));
         r[@"pwrseq_cntl"]     = @(fbNum(fb, CFSTR("RBFBPwrSeq0LiveCntl"), 0));
         r[@"pwrseq_state"]    = @(fbNum(fb, CFSTR("RBFBPwrSeq0LiveState"), 0));
+        r[@"s3_armed"]        = @(fbNum(fb, CFSTR("RBFBS3Armed"), 0));
+        r[@"s3_sleeps"]       = @(fbNum(fb, CFSTR("RBFBS3Sleeps"), 0));
+        r[@"s3_wakes"]        = @(fbNum(fb, CFSTR("RBFBS3Wakes"), 0));
+        r[@"ext_hpd_mask"]    = @(fbNum(fb, CFSTR("RBFBExtHpdMask"), 0));
+        r[@"ext_hdmi"]        = @(fbNum(fb, CFSTR("RBFBExtHdmiConnected"), 0));
+        r[@"ext_dp"]          = @(fbNum(fb, CFSTR("RBFBExtDpConnected"), 0));
+        r[@"ext_edid_valid"]  = @(fbNum(fb, CFSTR("RBFBExtEdidValid"), 0));
+        r[@"ext_port_type"]   = @(fbNum(fb, CFSTR("RBFBExtPortType"), 0));
+        r[@"ext_pref_w"]      = @(fbNum(fb, CFSTR("RBFBExtPrefWidth"), 0));
+        r[@"ext_pref_h"]      = @(fbNum(fb, CFSTR("RBFBExtPrefHeight"), 0));
+        r[@"ext_pref_hz_mhz"] = @(fbNum(fb, CFSTR("RBFBExtPrefHzMilli"), 0));
+        r[@"ext_pix_khz"]     = @(fbNum(fb, CFSTR("RBFBExtPixKhz"), 0));
+        r[@"ext_mfg"]         = fbStr(fb, CFSTR("RBFBExtMfg"));
+        r[@"ext_monitor_name"]= fbStr(fb, CFSTR("RBFBExtMonitorName"));
+        r[@"ddc_refuse"]      = @(fbNum(fb, CFSTR("RBFBDdcRefuse"), 0));
     }
     return r;
 }
@@ -205,7 +226,7 @@ static NSData *handleLine(NSString *line)
 
     NSString *cmd = [toks[0] uppercaseString];
     if ([cmd isEqualToString:@"PING"]) {
-        return jsonLine(@{ @"ok": @YES, @"version": @"1.3" });
+        return jsonLine(@{ @"ok": @YES, @"version": @"1.4" });
     }
 
     io_service_t peer = IOServiceGetMatchingService(
@@ -510,6 +531,19 @@ static NSData *handleLine(NSString *line)
                 }
             }
         }
+    } else if ([cmd isEqualToString:@"EXT_PROBE"]) {
+        if (!fb) {
+            resp = errLine(@"no_fb");
+        } else {
+            kern_return_t kr = IORegistryEntrySetCFProperties(
+                fb, (__bridge CFDictionaryRef)@{ @"RBFBExtProbe": @1 });
+            if (kr != KERN_SUCCESS) {
+                resp = errLine([NSString stringWithFormat:@"ext_probe_0x%x", kr]);
+            } else {
+                usleep(120000);
+                resp = jsonLine(collectSnapshot(peer, fb));
+            }
+        }
     } else {
         resp = errLine(@"unknown_cmd");
     }
@@ -528,6 +562,62 @@ static void writeAll(int fd, const void *buf, size_t len)
         if (w <= 0) { break; }
         off += (size_t)w;
     }
+}
+
+/* Stage 6D: Deep Display Sleep power-saving on S0ix (Modern Standby) systems.
+ * Watches RBAMDFramebuffer's RBFBDispPowerOn edge:
+ *   1 -> 0 (display off): saves user GFXCLK range and caps GFXCLK to 200..400 MHz.
+ *   0 -> 1 (display on):  restores saved GFXCLK range immediately.
+ * Never touches OTG0, PANEL_DIGON, or system sleep policy. */
+static int      g_dispLastOn       = -1;
+static BOOL     g_deepSleepActive  = NO;
+static uint32_t g_deepSleepSaved   = 0;
+
+static void checkDeepDisplaySleep(void)
+{
+    io_service_t fb = IOServiceGetMatchingService(
+        kIOMainPortDefault, IOServiceMatching("RBAMDFramebuffer"));
+    if (!fb) { return; }
+    int dispOn = -1;
+    CFTypeRef v = IORegistryEntryCreateCFProperty(fb, CFSTR("RBFBDispPowerOn"),
+                                                  kCFAllocatorDefault, 0);
+    if (v) {
+        if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
+            dispOn = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
+        }
+        CFRelease(v);
+    }
+    IOObjectRelease(fb);
+    if (dispOn < 0) { return; }
+
+    if (g_dispLastOn < 0) {
+        g_dispLastOn = dispOn;
+        return;
+    }
+    if (dispOn == g_dispLastOn) { return; }
+    g_dispLastOn = dispOn;
+
+    io_service_t peer = IOServiceGetMatchingService(
+        kIOMainPortDefault, IOServiceMatching("RembrandtGPUPeer"));
+    if (!peer) { return; }
+
+    if (dispOn == 0 && !g_deepSleepActive) {
+        NSDictionary *d = readPeerDiag(peer);
+        long limMin = diagNum(d, @"smu_gfx_hard_min", 0);
+        long limMax = diagNum(d, @"smu_gfx_soft_max", 0);
+        g_deepSleepSaved = (limMin > 0 && limMax >= limMin)
+            ? (((uint32_t)limMin << 16) | (uint32_t)limMax) : 0u;
+        uint32_t lowCap = (200u << 16) | 400u;
+        if (IORegistryEntrySetCFProperties(
+                peer, (__bridge CFDictionaryRef)@{ @"RBGPUSmuGfxRange": @(lowCap) }) == KERN_SUCCESS) {
+            g_deepSleepActive = YES;
+        }
+    } else if (dispOn == 1 && g_deepSleepActive) {
+        (void)IORegistryEntrySetCFProperties(
+            peer, (__bridge CFDictionaryRef)@{ @"RBGPUSmuGfxRange": @(g_deepSleepSaved) });
+        g_deepSleepActive = NO;
+    }
+    IOObjectRelease(peer);
 }
 
 int main(int argc, char **argv)
@@ -567,6 +657,16 @@ int main(int argc, char **argv)
     }
 
     while (!g_stop) {
+        struct pollfd pfd = { .fd = sfd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, 1500);
+        if (pr < 0) {
+            if (errno == EINTR) { continue; }
+            break;
+        }
+        if (pr == 0) {
+            @autoreleasepool { checkDeepDisplaySleep(); }
+            continue;
+        }
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) {
             if (errno == EINTR) { continue; }
