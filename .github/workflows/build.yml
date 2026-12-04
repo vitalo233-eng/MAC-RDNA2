@@ -1,0 +1,161 @@
+name: Build MAC-RDNA2 Drivers & App
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish a GitHub Release with attached .zip bundles'
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release tag (e.g. v1.2.0, used when publish_release=true)'
+        type: string
+        default: 'v1.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS x86_64 — Tests, Kexts & MAC-RDNA2.app
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout MAC-RDNA2
+        uses: actions/checkout@v4
+
+      - name: Environment info
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version || clang --version
+          swiftc --version
+
+      - name: Fetch external SDKs and reference headers
+        run: |
+          sh tools/fetch_linux_ref.sh
+          sh tools/fetch_amd_fw.sh
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git third_party/MacKernelSDK
+          git clone --depth 1 https://github.com/acidanthera/Lilu.git third_party/Lilu
+
+      - name: Run full host test suite (make hosttest)
+        run: make hosttest
+
+      - name: Build RBAMDFramebuffer.kext (DCN 3.1.2)
+        run: |
+          make fbkext
+          plutil -lint build/out/RBAMDFramebuffer.kext/Contents/Info.plist
+          dwarfdump --uuid build/out/RBAMDFramebuffer.kext/Contents/MacOS/RBAMDFramebuffer
+
+      - name: Build RembrandtGPU.kext (RELEASE=1, no baked VBIOS)
+        run: |
+          make plugin RELEASE=1
+          plutil -lint build-release/out/RembrandtGPU.kext/Contents/Info.plist
+          dwarfdump --uuid build-release/out/RembrandtGPU.kext/Contents/MacOS/RembrandtGPU
+
+      - name: Build MAC-RDNA2.app, macrdna2-daemon & smupoll
+        run: |
+          make smupoll
+          make control
+          plutil -lint build/out/MAC-RDNA2.app/Contents/Info.plist
+          codesign -v build/out/MAC-RDNA2.app
+
+      - name: Package release bundles
+        run: |
+          rm -rf dist stage-app stage-drv
+          mkdir -p dist stage-app/MAC-RDNA2-App stage-drv/MAC-RDNA2-Drivers
+
+          # 1. Prebuilt App + Daemon + CLI bundle
+          cp -R build/out/MAC-RDNA2.app stage-app/MAC-RDNA2-App/
+          cp build/out/macrdna2-daemon stage-app/MAC-RDNA2-App/
+          cp build/out/smupoll stage-app/MAC-RDNA2-App/
+          cp tools/MacRDNA2Control/com.macrdna2.gpuctl.plist stage-app/MAC-RDNA2-App/
+          cp LICENSE stage-app/MAC-RDNA2-App/
+          cat > stage-app/MAC-RDNA2-App/install-app.sh << 'EOF'
+          #!/bin/sh
+          set -eu
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          # Clean up legacy RadeonizedControl if present
+          pkill -x RadeonizedControl 2>/dev/null || true
+          sudo launchctl bootout system /Library/LaunchDaemons/com.radeonized.gpuctl.plist 2>/dev/null || true
+          sudo rm -f /Library/LaunchDaemons/com.radeonized.gpuctl.plist /usr/local/libexec/radeon680m-daemon /var/run/radeon680m.sock
+          rm -rf /Applications/RadeonizedControl.app "$HOME/Library/LaunchAgents/com.radeonized.control.plist"
+
+          sudo mkdir -p /usr/local/libexec /usr/local/bin
+          sudo launchctl bootout system /Library/LaunchDaemons/com.macrdna2.gpuctl.plist 2>/dev/null || true
+          sudo install -m 0755 -o root -g wheel "$DIR/macrdna2-daemon" /usr/local/libexec/macrdna2-daemon
+          sudo install -m 0755 -o root -g wheel "$DIR/smupoll" /usr/local/bin/smupoll
+          sudo install -m 0644 -o root -g wheel "$DIR/com.macrdna2.gpuctl.plist" /Library/LaunchDaemons/com.macrdna2.gpuctl.plist
+          sudo launchctl bootstrap system /Library/LaunchDaemons/com.macrdna2.gpuctl.plist
+          sudo launchctl kickstart -k system/com.macrdna2.gpuctl
+
+          pkill -x MAC-RDNA2 2>/dev/null || true
+          rm -rf /Applications/MAC-RDNA2.app
+          cp -R "$DIR/MAC-RDNA2.app" /Applications/MAC-RDNA2.app
+          echo "Installed /Applications/MAC-RDNA2.app + macrdna2-daemon + /usr/local/bin/smupoll"
+          EOF
+          chmod +x stage-app/MAC-RDNA2-App/install-app.sh
+          ditto -c -k --sequesterRsrc --keepParent stage-app/MAC-RDNA2-App dist/MAC-RDNA2-App-macOS.zip
+
+          # 2. Prebuilt Drivers bundle (RembrandtGPU.kext RELEASE=1 + RBAMDFramebuffer.kext)
+          cp -R build-release/out/RembrandtGPU.kext stage-drv/MAC-RDNA2-Drivers/
+          cp -R build/out/RBAMDFramebuffer.kext stage-drv/MAC-RDNA2-Drivers/
+          cp tools/vbios_plist.py tools/efi.sh tools/fbinstall.sh stage-drv/MAC-RDNA2-Drivers/
+          cp LICENSE third_party/LICENSE.amdgpu stage-drv/MAC-RDNA2-Drivers/
+          {
+            echo "Commit: ${GITHUB_SHA}"
+            dwarfdump --uuid build-release/out/RembrandtGPU.kext/Contents/MacOS/RembrandtGPU
+            dwarfdump --uuid build/out/RBAMDFramebuffer.kext/Contents/MacOS/RBAMDFramebuffer
+          } > stage-drv/MAC-RDNA2-Drivers/UUIDs.txt
+          ditto -c -k --sequesterRsrc --keepParent stage-drv/MAC-RDNA2-Drivers dist/MAC-RDNA2-Drivers-macOS.zip
+
+          (cd dist && shasum -a 256 MAC-RDNA2-App-macOS.zip MAC-RDNA2-Drivers-macOS.zip > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          cat stage-drv/MAC-RDNA2-Drivers/UUIDs.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MAC-RDNA2-macOS-x86_64
+          path: |
+            dist/MAC-RDNA2-App-macOS.zip
+            dist/MAC-RDNA2-Drivers-macOS.zip
+            dist/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release (on tag v* or manual dispatch)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ inputs.release_tag }}"
+          fi
+          NOTES="Automated macOS x86_64 build of **MAC-RDNA2** (\`RembrandtGPU.kext\` RELEASE=1, \`RBAMDFramebuffer.kext\`, \`MAC-RDNA2.app\`, \`macrdna2-daemon\`, \`smupoll\`).
+
+          All host tests (\`make hosttest\`) and \`kmutil libraries\` verification passed.
+
+          **Note:** \`RembrandtGPU.kext\` ships without a board VBIOS — inject your laptop's own VFCT ROM via \`vbios_plist.py\` before copying to \`EFI/OC/Kexts/\`.
+
+          \`\`\`
+          $(cat stage-drv/MAC-RDNA2-Drivers/UUIDs.txt)
+          \`\`\`
+
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/MAC-RDNA2-App-macOS.zip dist/MAC-RDNA2-Drivers-macOS.zip dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/MAC-RDNA2-App-macOS.zip dist/MAC-RDNA2-Drivers-macOS.zip dist/SHA256SUMS.txt \
+              --title "MAC-RDNA2 $TAG" \
+              --notes "$NOTES"
+          fi

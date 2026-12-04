@@ -1,0 +1,635 @@
+/* 3ext-f: which stage of Navi21's createControllerServices stopped before
+ * createLinks, as a verdict over counts.
+ *
+ * Each case pins a verdict the path can actually produce, or a contradiction
+ * the path cannot produce. A break-it sweep removes one guard at a time in
+ * src/common/rb_csvstages.h and requires a FAIL for each (rule 48).
+ */
+#include <stdio.h>
+#include <stdint.h>
+
+#include "../../src/common/rb_csvstages.h"
+
+static int fails;
+static void ck(int cond, const char *what) {
+    if (!cond) { printf("FAIL csvstages: %s\n", what); fails++; }
+}
+
+int csvstages_tests(void);
+
+/* A fully clean pass: every stage entered once, nothing NULL, CS returned 0
+ * after createLinks ran. Every other case is this with one thing changed. */
+static rb_csv_counts clean(void) {
+    rb_csv_counts c = {0};
+    c.routed = 1; c.linkRouted = 1;
+    c.logE = 1;  c.fmE = 1;  c.mcilE = 1;
+    c.csE = 1;   c.csDone = 1; c.csRet = 0;
+    c.gsmE = 1;  c.bmpE = 1; c.pplE = 1; c.dalE = 1;
+    c.curE = RB_CSV_CURSOR_N; c.curN = 0;
+    c.linkE = 1;
+    return c;
+}
+
+static uint32_t v(rb_csv_counts c) { return rb_csv_verdict(&c); }
+
+int csvstages_tests(void) {
+    fails = 0;
+
+    /* ---- the constants the disassembly fixed ------------------------- */
+    ck(RB_CSV_IORET_BAIL == 0xE00002C9u,
+       "the bail code is the value r14d holds before the first Navi21 guard");
+    ck(RB_CSV_CURSOR_N == 6u, "the cursor loop bound is six (cmpq $6)");
+
+    /* ---- verdict codes are distinct -------------------------------- */
+    {
+        const uint32_t codes[] = {
+            RB_CSV_V_UNROUTED, RB_CSV_V_NOT_RUN, RB_CSV_V_LOG_NULL,
+            RB_CSV_V_FM_NULL, RB_CSV_V_MCIL_NOT_RUN, RB_CSV_V_MCIL_NULL,
+            RB_CSV_V_CS_NOT_RUN, RB_CSV_V_GSM_NULL, RB_CSV_V_BMP_NULL,
+            RB_CSV_V_PPL_NULL, RB_CSV_V_DAL_NULL, RB_CSV_V_CUR_NULL,
+            RB_CSV_V_CS_NOT_RETURNED, RB_CSV_V_CS_BAILED, RB_CSV_V_NOTHING,
+            RB_CSV_V_CONTAMINATED,
+            RB_CSV_V_PDI_NOT_ENTERED, RB_CSV_V_PDI_NOT_RETURNED,
+            RB_CSV_V_PDI_BAILED, RB_CSV_V_CCS_NOT_ENTERED,
+            RB_CSV_V_CCS_NOT_RETURNED, RB_CSV_V_CCS_BAILED,
+            RB_CSV_V_F118_ELIMINATED,
+        };
+        int distinct = 1;
+        for (unsigned i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+            for (unsigned j = i + 1; j < sizeof(codes) / sizeof(codes[0]); j++) {
+                if (codes[i] == codes[j]) { distinct = 0; }
+            }
+        }
+        ck(distinct, "every verdict code is distinct");
+        ck(RB_CSV_V_UNROUTED == 0u,
+           "UNROUTED is zero: a missing route must never read as a finding");
+    }
+
+    /* ---- the clean path ----------------------------------------------- */
+    ck(v(clean()) == RB_CSV_V_NOTHING,
+       "a full clean pass with CS returning zero is NOTHING");
+
+    /* ---- routed gate (G1) -------------------------------------------- */
+    {
+        rb_csv_counts z = {0};
+        ck(v(z) == RB_CSV_V_UNROUTED,
+           "all-zero and unrouted is UNROUTED, not NOT_RUN (G1)");
+        rb_csv_counts c = clean();
+        c.routed = 0;
+        ck(v(c) == RB_CSV_V_UNROUTED,
+           "a refused route masks a clean-looking count set (G1)");
+    }
+
+    /* ---- never entered (G16) ------------------------------------------ */
+    {
+        rb_csv_counts z = {0};
+        z.routed = 1;
+        ck(v(z) == RB_CSV_V_NOT_RUN,
+           "routed, nothing entered: start never reached the logger (G16)");
+    }
+
+    /* ---- upstream NULLs (G17, G18, G19) ------------------------------- */
+    {
+        rb_csv_counts c = clean();
+        c.logN = 1;
+        c.csE = 0; c.csDone = 0; c.csRet = 0; c.gsmE = 0; c.bmpE = 0;
+        c.pplE = 0; c.dalE = 0; c.curE = 0; c.linkE = 0; c.fmE = 0; c.mcilE = 0;
+        c.fmE = 0; c.logE = 1;
+        ck(v(c) == RB_CSV_V_LOG_NULL,
+           "createAmdLogger NULL bails start to TRUE with CS never called (G17)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.fmN = 1; c.mcilE = 0; c.mcilN = 0; c.csE = 0; c.csDone = 0; c.csRet = 0;
+        c.gsmE = 0; c.bmpE = 0; c.pplE = 0; c.dalE = 0; c.curE = 0; c.linkE = 0;
+        ck(v(c) == RB_CSV_V_FM_NULL,
+           "createFeatureManager NULL is its own stage (G18)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.mcilN = 1; c.csE = 0; c.csDone = 0; c.csRet = 0;
+        c.gsmE = 0; c.bmpE = 0; c.pplE = 0; c.dalE = 0; c.curE = 0; c.linkE = 0;
+        ck(v(c) == RB_CSV_V_MCIL_NULL,
+           "createMCILHelper NULL is its own stage (G19)");
+    }
+
+    /* ---- the unrouted windows (G20, G21) ------------------------------ */
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1;   /* clean, MCIL never entered */
+        ck(v(c) == RB_CSV_V_MCIL_NOT_RUN,
+           "upstream clean and MCIL never entered names the window BEFORE it "
+           "(populateDeviceInfo, CoreServices, 0x118), not CS (G20)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.mcilE = 1;
+        ck(v(c) == RB_CSV_V_CS_NOT_RUN,
+           "MCIL entered and clean, CS never entered names the window BETWEEN "
+           "them (readProjectName, 0x120) (G21)");
+    }
+
+    /* ---- CS-stage NULLs (G22..G26) ------------------------------------
+     * A NULL at one stage means nothing DOWNSTREAM was entered, so every
+     * later stage is zeroed here. Leaving them at "clean" would trip the chain
+     * guard instead, and the case would test the wrong guard. */
+    {
+        rb_csv_counts c = clean();
+        c.gsmN = 1; c.bmpE = 0; c.pplE = 0; c.dalE = 0; c.curE = 0; c.linkE = 0;
+        c.csRet = RB_CSV_IORET_BAIL;
+        ck(v(c) == RB_CSV_V_GSM_NULL,
+           "createGpuStatusMonitor NULL, CS returned the bail code (G22)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.bmpN = 1; c.pplE = 0; c.dalE = 0; c.curE = 0; c.linkE = 0;
+        c.csRet = RB_CSV_IORET_BAIL;
+        ck(v(c) == RB_CSV_V_BMP_NULL,
+           "createBootModeParser NULL (G23)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.pplN = 1; c.dalE = 0; c.curE = 0; c.linkE = 0;
+        c.csRet = RB_CSV_IORET_BAIL;
+        ck(v(c) == RB_CSV_V_PPL_NULL,
+           "createPowerPlayHelper NULL (G24)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.dalN = 1; c.curE = 0; c.linkE = 0;
+        c.csRet = RB_CSV_IORET_BAIL;
+        ck(v(c) == RB_CSV_V_DAL_NULL,
+           "createDalHelper NULL (G25)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.curE = 3; c.curN = 1; c.csRet = RB_CSV_IORET_BAIL; c.linkE = 0;
+        ck(v(c) == RB_CSV_V_CUR_NULL,
+           "a cursor NULL on the third pass, with createLinks never called "
+           "(G26)");
+    }
+
+    /* ---- CS entered, not returned, and bailed (G27, G28) -------------- */
+    {
+        rb_csv_counts c = clean();
+        c.csDone = 0; c.csRet = 0; c.linkE = 0;
+        ck(v(c) == RB_CSV_V_CS_NOT_RETURNED,
+           "CS entered with every creator clean and never returned is a wedge "
+           "or an in-progress stage, not NOTHING (G27)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.csRet = 0xE00002BCu;   /* createLink's own failure */
+        ck(v(c) == RB_CSV_V_CS_BAILED,
+           "every creator clean, CS returned non-zero: bailed AFTER the "
+           "creators (G28)");
+    }
+
+    /* ---- contradictions the path cannot produce ----------------------- */
+    {
+        rb_csv_counts c = clean();
+        c.gsmN = 1; c.bmpE = 0; c.pplE = 0; c.dalE = 0; c.curE = 0;
+        c.linkE = 0; c.csRet = 0;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "CS returned zero with a creator NULL: every bail returns the bail "
+           "code, so zero beside a NULL is a contradiction (G13)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.linkE = 0;   /* csRet still zero */
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "CS returned zero but createLinks was never called: the success "
+           "path runs through createLinks (G14)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.linkRouted = 0; c.linkE = 0;
+        ck(v(c) == RB_CSV_V_NOTHING,
+           "createLinks UNROUTED makes its count no reading, so zero linkE is "
+           "not a contradiction (G14, its linkRouted term)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.curN = 1; c.curE = 2; c.csRet = RB_CSV_IORET_BAIL; c.linkE = 1;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "a cursor bailed the loop yet createLinks was entered (G15)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.curE = 7;   /* one more than the loop bound, dalE 1 */
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "more cursor calls than the loop bound per CS entry (G11)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.fmE = 1;   /* fm entered, logger never did */
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "feature manager entered with no logger entry - it cannot be "
+           "reached past a logger that did not run (G4)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.mcilE = 1;   /* MCIL with no FM pass */
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "MCIL entered without a feature manager pass (G5)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.mcilE = 0; c.csE = 1;
+        c.linkRouted = 0; c.linkE = 0; c.csDone = 1;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "CS entered without an MCIL pass (G6)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.mcilE = 1;
+        c.gsmE = 1;   /* a creator inside CS with CS never entered */
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "a CS-stage creator entered with CS never entered (G7)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.bmpE = 1; c.gsmN = 1; c.csRet = RB_CSV_IORET_BAIL;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "bmp entered after gsm NULL (G8)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.pplE = 1; c.bmpN = 1; c.csRet = RB_CSV_IORET_BAIL;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "ppl entered after bmp NULL (G9)");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.dalE = 1; c.pplN = 1; c.csRet = RB_CSV_IORET_BAIL;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "dal entered after ppl NULL (G10)");
+    }
+    {
+        /* CS-stage zeroed as well: with CS entered and MCIL not, G6 would
+         * catch this first and the case would pass for the wrong reason. */
+        rb_csv_counts c = {0};
+        c.routed = 1;
+        c.logE = 2; c.logN = 1; c.fmE = 1; c.fmN = 1;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "two NULL stages in one boot: a NULL bails the whole path, so only "
+           "one can ever be recorded (G3). Isolated: no CS-stage entries, so "
+           "G6 cannot fire first");
+    }
+    {
+        rb_csv_counts c = clean();
+        c.curE = 1; c.curN = 2; c.linkE = 0; c.csRet = RB_CSV_IORET_BAIL;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "more NULL returns than entries is impossible (G2). Isolated on the "
+           "cursor: a logger case would be caught by G4 first and pass for the "
+           "wrong reason");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.csE = 0; c.csDone = 1;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "CS returned without an entry (G12)");
+    }
+
+    /* ================= 3ext-g: the window, with the 3ext-g routes ========
+     * window() is the state just after createFeatureManager returned clean:
+     * the logger and FM entered, nothing else. Each case adds exactly the
+     * stage it names. */
+    {
+        rb_csv_counts c = clean();
+        c.csgRouted = 1; c.pdiE = 1; c.pdiDone = 1; c.ccsE = 1; c.ccsDone = 1;
+        ck(v(c) == RB_CSV_V_NOTHING,
+           "the full chain with the 3ext-g routes is NOTHING: K1-K4 hold on a "
+           "clean path, so none of them is a false contradiction");
+    }
+    /* The brief's premise, tested: CoreServices returned zero and MCIL never
+     * entered is the 0x118 guard's reading (B8), NOT a contradiction. */
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 1; c.pdiRet = 0;
+        c.ccsE = 1; c.ccsDone = 1; c.ccsRet = 0;
+        ck(v(c) == RB_CSV_V_F118_ELIMINATED,
+           "CoreServices returned zero with MCIL never entered is the 0x118 "
+           "guard's window, not CONTAMINATED (W7)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 0;
+        ck(v(c) == RB_CSV_V_PDI_NOT_ENTERED,
+           "feature manager clean, populateDeviceInfo never entered (W1)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 0;
+        ck(v(c) == RB_CSV_V_PDI_NOT_RETURNED,
+           "populateDeviceInfo entered, no return (W2)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 1; c.pdiRet = RB_CSV_IORET_BAIL;
+        ck(v(c) == RB_CSV_V_PDI_BAILED,
+           "populateDeviceInfo returned non-zero: B6 (W3)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 1; c.pdiRet = 0; c.ccsE = 0;
+        ck(v(c) == RB_CSV_V_CCS_NOT_ENTERED,
+           "populateDeviceInfo returned zero, CoreServices never entered (W4)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 1; c.pdiRet = 0;
+        c.ccsE = 1; c.ccsDone = 0;
+        ck(v(c) == RB_CSV_V_CCS_NOT_RETURNED,
+           "CoreServices entered, no return (W5)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 1; c.pdiRet = 0;
+        c.ccsE = 1; c.ccsDone = 1; c.ccsRet = 0xE00002BCu;
+        ck(v(c) == RB_CSV_V_CCS_BAILED,
+           "CoreServices returned non-zero: B7 (W6)");
+    }
+    /* Contradictions on the 3ext-g counters (K1-K4). Each is isolated: the
+     * other stage counters are set so that no EARLIER check can fire first. */
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 2;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "populateDeviceInfo returned more often than it was entered (K1)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 1; c.pdiRet = 0;
+        c.ccsE = 1; c.ccsDone = 2;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "CoreServices returned more often than it was entered (K2)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 0; c.ccsE = 1;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "CoreServices entered while populateDeviceInfo has not returned (K3)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 1; c.pdiRet = RB_CSV_IORET_BAIL; c.ccsE = 1;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "CoreServices entered after populateDeviceInfo bailed (K3, return)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.mcilE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 1; c.pdiRet = 0;
+        c.ccsE = 1; c.ccsDone = 1; c.ccsRet = RB_CSV_IORET_BAIL;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "MCIL entered after CoreServices bailed (K4, return)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.mcilE = 1; c.csgRouted = 1;
+        c.pdiE = 1; c.pdiDone = 1; c.pdiRet = 0; c.ccsE = 0;
+        ck(v(c) == RB_CSV_V_CONTAMINATED,
+           "MCIL entered with CoreServices never entered (K4, entry)");
+    }
+    /* The gates. With csgRouted 0 the csg counters are zero in production, so
+     * these pin the gate by setting the counters the gate is there to ignore. */
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.mcilE = 1; c.csgRouted = 0;
+        ck(v(c) == RB_CSV_V_CS_NOT_RUN,
+           "MCIL entered, unrouted csg: K4 must not read the csg counters, so "
+           "the window answers as 3ext-f did (K4 gate)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 0;
+        c.ccsE = 1; c.pdiDone = 0;
+        ck(v(c) == RB_CSV_V_MCIL_NOT_RUN,
+           "unrouted csg with CoreServices counts set: K3 must not read them "
+           "(K3 gate)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 0;
+        c.pdiDone = 1;
+        ck(v(c) == RB_CSV_V_MCIL_NOT_RUN,
+           "unrouted csg with a populateDeviceInfo return set: K1 must not "
+           "read it (K1 gate)");
+    }
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 0;
+        c.ccsE = 1; c.ccsDone = 2;
+        ck(v(c) == RB_CSV_V_MCIL_NOT_RUN,
+           "unrouted csg with a CoreServices return count set: K2 must not "
+           "read it (K2 gate)");
+    }
+    /* The window answers 5 when the csg routes are absent, as before. */
+    {
+        rb_csv_counts c = {0};
+        c.routed = 1; c.logE = 1; c.fmE = 1; c.csgRouted = 0;
+        ck(v(c) == RB_CSV_V_MCIL_NOT_RUN,
+           "csgRouted 0 keeps 3ext-f's MCIL_NOT_RUN as the fallback");
+    }
+
+    /* ================= 3ext-g: the pointer bounds ============================
+     * rule 19: a NULL check is not a pointer check. These pin the floors the
+     * 0x118 read depends on, in the sense the read needs them (heap bounded
+     * below; the vtable band bounded both ways, the whole slot inside it). */
+    {
+        ck(!rb_csg_heap_ok(0), "NULL is not a heap object (rule 19)");
+        ck(rb_csg_heap_ok(0xffffff8000000000ULL),
+           "the kalloc floor itself is a heap object");
+        ck(!rb_csg_heap_ok(0xffffff7f80000000ULL),
+           "a kext text address is not a heap object");
+        ck(!rb_csg_heap_ok(0xffffff8000000004ULL),
+           "a misaligned heap pointer is refused");
+    }
+    {
+        ck(!rb_csg_vtable_ok(0), "NULL vtable refused");
+        ck(rb_csg_vtable_ok(0xffffff7f80000000ULL),
+           "the bottom of the kext band is a vtable");
+        ck(!rb_csg_vtable_ok(0xffffff7f7ffffff8ULL),
+           "below the kext band is refused");
+        ck(!rb_csg_vtable_ok(0xffffff8000000000ULL),
+           "the kalloc floor is not a vtable");
+        ck(!rb_csg_vtable_ok(0xffffff7fffffff00ULL),
+           "a vtable whose 0x118 slot would cross the kalloc floor is refused");
+        ck(!rb_csg_vtable_ok(0xffffffffffffff00ULL),
+           "a vtable near the top of the address space is refused: vt+0x11f "
+           "wraps to a small value, so only the vt < kalloc floor term stops it");
+    }
+    {
+        ck(RB_CSG_F118_SLOT == 0x118ULL,
+           "the vcall slot is 0x118 (bf9f9b5)");
+        ck(RB_CSG_OBJ_OFFSET == 0x78f8ULL,
+           "the object is at +0x78f8 (bf9f9ab)");
+    }
+
+    /* ================= 3ext-h: the CoreServices field derivation ============
+     * Each case is a state the path can produce, or one it cannot. Fields are in
+     * PATH order: [0] +0x78f8 G1, [1] +0x78f0 G2, [2] +0x7908 G3, [3] +0x7900 G4.
+     * `chg` is exit != entry. A NULL entry with a NULL exit is chg 0: the call
+     * stored NULL over NULL, which is the case the derivation has to resolve. */
+    {
+        const uint32_t N = RB_CSH_C_NULL, O = RB_CSH_C_OK, R = RB_CSH_C_REFUSED;
+        const uint32_t X = RB_CSH_C_NOTREAD;
+        const uint32_t BAIL = RB_CSV_IORET_BAIL;
+        rb_csh_field f[4];
+#define CSH_SET(a,b,c,d) do { \
+            rb_csh_field t_[4] = { a, b, c, d }; \
+            for (int k_ = 0; k_ < 4; k_++) { f[k_] = t_[k_]; } } while (0)
+#define CSH_F(chg_, ent_, exi_) ((rb_csh_field){ (chg_), (ent_), (exi_) })
+
+        /* success: every field stored, every exit non-NULL, CS returns 0 */
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O));
+        ck(rb_csh_stage(1, 0, f) == RB_CSH_S_OK,
+           "success: all four stored and non-NULL, return 0, is OK");
+
+        /* G1: the DMM returned NULL over a NULL entry (chg 0), or over garbage */
+        CSH_SET(CSH_F(0,N,N), CSH_F(0,N,N), CSH_F(0,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_G1,
+           "bail at G1: +0x78f8 NULL over NULL, later fields unreached");
+        CSH_SET(CSH_F(1,O,N), CSH_F(0,N,N), CSH_F(0,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_G1,
+           "bail at G1: +0x78f8 changed to NULL, later fields unreached");
+
+        /* G2: RegisterAccess NULL, after a non-NULL DMM store */
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,N), CSH_F(0,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_G2,
+           "bail at G2: +0x78f0 NULL, DMM stored non-NULL, later unreached");
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,O,N), CSH_F(0,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_G2,
+           "bail at G2: +0x78f0 changed to NULL from a garbage entry");
+
+        /* G3: BiosParser NULL, after two non-NULL stores */
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_G3,
+           "bail at G3: +0x7908 NULL after two non-NULL stores");
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(0,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_G3,
+           "bail at G3: +0x7908 NULL over NULL (chg 0), later unreached");
+
+        /* G4: AsicInfo NULL, after three non-NULL stores */
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,O,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_G4,
+           "bail at G4: +0x7900 changed to NULL after three non-NULL stores");
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_G4,
+           "bail at G4: +0x7900 NULL over NULL (chg 0)");
+
+        /* CONTAMINATED: the states the path cannot produce */
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_CONTAM,
+           "ccsRet nonzero but all four changed and non-NULL is CONTAMINATED");
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,N));
+        ck(rb_csh_stage(1, 0, f) == RB_CSH_S_CONTAM,
+           "ccsRet 0 with a NULL exit is CONTAMINATED: success has no NULL");
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(0,O,O));
+        ck(rb_csh_stage(1, 0, f) == RB_CSH_S_CONTAM,
+           "success with an unchanged last field is CONTAMINATED (a fresh "
+           "allocation cannot equal its entry)");
+        CSH_SET(CSH_F(0,O,O), CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O));
+        ck(rb_csh_stage(1, 0, f) == RB_CSH_S_CONTAM,
+           "a later field changed while +0x78f8 did not is CONTAMINATED");
+        CSH_SET(CSH_F(0,O,O), CSH_F(0,N,N), CSH_F(0,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_CONTAM,
+           "bail with an unchanged +0x78f8 that is non-NULL and no changed "
+           "field is CONTAMINATED: a bail needs a NULL store");
+        CSH_SET(CSH_F(1,N,O), CSH_F(0,N,N), CSH_F(0,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_G2,
+           "bail with a NULL that is unchanged at +0x78f0 (NULL over NULL) is G2");
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,N), CSH_F(1,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_CONTAM,
+           "a field changed after the first NULL exit is CONTAMINATED");
+        CSH_SET(CSH_F(0,O,O), CSH_F(0,N,N), CSH_F(0,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_CONTAM,
+           "an unchanged non-NULL +0x78f8 before a NULL +0x78f0 is CONTAMINATED: "
+           "the earlier store must have happened to reach G2");
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O));
+        ck(rb_csh_stage(1, 0xE00002BCu, f) == RB_CSH_S_CONTAM,
+           "a CoreServices return that is neither 0 nor the bail code is CONTAMINATED");
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,O,N));
+        ck(rb_csh_stage(1, 0xE00002BCu, f) == RB_CSH_S_CONTAM,
+           "a G4 bail carrying the createLinks code is CONTAMINATED: CS only returns the bail constant");
+
+        /* REFUSED: a reached field holds a non-pointer; the stage is not named */
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,R), CSH_F(1,N,O), CSH_F(1,N,O));
+        ck(rb_csh_stage(1, 0, f) == RB_CSH_S_REFUSED,
+           "success with a refused (non-pointer) exit is REFUSED, not OK");
+        CSH_SET(CSH_F(1,N,R), CSH_F(1,N,N), CSH_F(0,N,N), CSH_F(0,N,N));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_REFUSED,
+           "a refused exit before the NULL is REFUSED, not G2");
+
+        /* NOTREAD: the entry/exit reads are not both present */
+        CSH_SET(CSH_F(0,O,X), CSH_F(0,O,X), CSH_F(0,O,X), CSH_F(0,O,X));
+        ck(rb_csh_stage(1, 0, f) == RB_CSH_S_NOTRET,
+           "all four exit reads not run is NOTRET (CS entered, not returned)");
+        CSH_SET(CSH_F(1,X,O), CSH_F(1,X,O), CSH_F(1,X,O), CSH_F(1,X,O));
+        ck(rb_csh_stage(1, 0, f) == RB_CSH_S_CONTAM,
+           "an entry read not run with the exit read run is CONTAMINATED");
+        CSH_SET(CSH_F(1,N,O), CSH_F(1,N,O), CSH_F(1,N,N), CSH_F(0,X,X));
+        ck(rb_csh_stage(1, BAIL, f) == RB_CSH_S_CONTAM,
+           "a partial exit read (one NOTREAD) is CONTAMINATED: the exit reads are one block");
+
+        /* controller `this` not a heap object */
+        CSH_SET(CSH_F(0,X,X), CSH_F(0,X,X), CSH_F(0,X,X), CSH_F(0,X,X));
+        ck(rb_csh_stage(0, 0, f) == RB_CSH_S_CTL_REFUSED,
+           "a controller that fails the heap bound is CTL_REFUSED");
+#undef CSH_F
+#undef CSH_SET
+    }
+    {
+        /* the classes: NULL, a kalloc pointer, and two refusals */
+        ck(rb_csh_class(0) == RB_CSH_C_NULL, "zero is NULL");
+        ck(rb_csh_class(0xffffff8000000000ULL) == RB_CSH_C_OK,
+           "the kalloc floor is an OK pointer");
+        ck(rb_csh_class(0xffffff8000000008ULL) == RB_CSH_C_OK,
+           "an aligned kalloc pointer is OK");
+        ck(rb_csh_class(0xffffff7ffffffff8ULL) == RB_CSH_C_REFUSED,
+           "a value just below the kalloc floor is REFUSED, not OK (rule 19)");
+        ck(rb_csh_class(0xffffff7f80000000ULL) == RB_CSH_C_REFUSED,
+           "a kext text address is REFUSED");
+        ck(rb_csh_class(0xffffff8000000004ULL) == RB_CSH_C_REFUSED,
+           "a misaligned pointer is REFUSED");
+        ck(rb_csh_class(1ULL) == RB_CSH_C_REFUSED, "a small non-zero value is REFUSED");
+    }
+    {
+        ck(RB_CSH_ST(RB_CSH_C_OK, RB_CSH_C_NULL) == 9u,
+           "st packs entry * 4 + exit: OK/NULL is 9");
+        ck(RB_CSH_ST(RB_CSH_C_NOTREAD, RB_CSH_C_NOTREAD) == 0u,
+           "the seed 0 is NOTREAD/NOTREAD");
+        ck(RB_CSH_OFF_F8 == 0x78f8ULL && RB_CSH_OFF_F0 == 0x78f0ULL &&
+           RB_CSH_OFF_G8 == 0x7908ULL && RB_CSH_OFF_G0 == 0x7900ULL,
+           "the four field offsets are the ones the disassembly stores to");
+    }
+    {
+        const uint32_t codes[] = {
+            RB_CSH_S_UNSET, RB_CSH_S_NOTRET, RB_CSH_S_CTL_REFUSED, RB_CSH_S_OK,
+            RB_CSH_S_G1, RB_CSH_S_G2, RB_CSH_S_G3, RB_CSH_S_G4,
+            RB_CSH_S_REFUSED, RB_CSH_S_CONTAM,
+        };
+        int distinct = 1;
+        for (unsigned i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+            for (unsigned j = i + 1; j < sizeof(codes) / sizeof(codes[0]); j++) {
+                if (codes[i] == codes[j]) { distinct = 0; }
+            }
+        }
+        ck(distinct, "csh_stage codes are distinct");
+    }
+
+    if (fails == 0) { printf("csvstages: ok\n"); }
+    return fails;
+}

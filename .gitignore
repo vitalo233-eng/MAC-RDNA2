@@ -1,0 +1,7 @@
+build/
+logs/
+.DS_Store
+firmware/
+third_party/*
+!third_party/LICENSE.amdgpu
+build-release/

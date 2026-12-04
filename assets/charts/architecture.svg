@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 390" width="900" height="390" role="img" aria-label="MAC-RDNA2 Driver Architecture">
+  <defs>
+    <linearGradient id="abg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="100%" stop-color="#131922"/>
+    </linearGradient>
+    <linearGradient id="accentRed" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#E0242B"/>
+      <stop offset="100%" stop-color="#FF6B35"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="900" height="390" rx="16" fill="url(#abg)" stroke="#263040" stroke-width="1.5"/>
+
+  <text x="32" y="38" fill="#F3F4F6" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="19" font-weight="700">
+    Архитектура драйвера MAC-RDNA2
+  </text>
+  <text x="32" y="58" fill="#9CA3AF" font-family="-apple-system, sans-serif" font-size="12">
+    User-space контроллер · Привилегированный демон · Ядро Metal/OpenGL/SMU · Дисплейный драйвер DCN 3.1.2
+  </text>
+
+  <!-- Layer 1: User Space -->
+  <rect x="32" y="76" width="836" height="74" rx="12" fill="#161F2C" stroke="#2D3B4E" stroke-width="1.2"/>
+  <text x="48" y="96" fill="#60A5FA" font-family="ui-monospace, monospace" font-size="11" font-weight="700">USER SPACE</text>
+
+  <rect x="48" y="104" width="380" height="36" rx="8" fill="#1F2B3D" stroke="#3B82F6" stroke-width="1"/>
+  <text x="238" y="121" text-anchor="middle" fill="#F9FAFB" font-family="-apple-system, sans-serif" font-size="12.5" font-weight="700">MAC-RDNA2.app (SwiftUI + AppKit)</text>
+  <text x="238" y="135" text-anchor="middle" fill="#93C5FD" font-family="-apple-system, sans-serif" font-size="10.5">Телеметрия · STAPM/PPT · Частоты SMU · Stage 4 · Трей + Окно</text>
+
+  <rect x="454" y="104" width="195" height="36" rx="8" fill="#1F2B3D" stroke="#4B5563" stroke-width="1"/>
+  <text x="551" y="121" text-anchor="middle" fill="#F9FAFB" font-family="ui-monospace, monospace" font-size="12" font-weight="700">macrdna2-daemon</text>
+  <text x="551" y="135" text-anchor="middle" fill="#9CA3AF" font-family="ui-monospace, monospace" font-size="10">/var/run/macrdna2.sock</text>
+
+  <rect x="667" y="104" width="185" height="36" rx="8" fill="#1F2B3D" stroke="#4B5563" stroke-width="1"/>
+  <text x="759" y="121" text-anchor="middle" fill="#F9FAFB" font-family="ui-monospace, monospace" font-size="12" font-weight="700">smupoll CLI</text>
+  <text x="759" y="135" text-anchor="middle" fill="#9CA3AF" font-family="ui-monospace, monospace" font-size="10">perf · gfx · power · glcave · vcn</text>
+
+  <!-- Connectors -->
+  <line x1="428" y1="122" x2="454" y2="122" stroke="#60A5FA" stroke-width="1.5"/>
+  <line x1="551" y1="150" x2="551" y2="174" stroke="#60A5FA" stroke-width="1.5"/>
+  <line x1="300" y1="150" x2="300" y2="174" stroke="#FF6B35" stroke-width="1.5"/>
+  <line x1="740" y1="150" x2="740" y2="174" stroke="#2EE59D" stroke-width="1.5"/>
+
+  <!-- Layer 2: Kernel Space -->
+  <rect x="32" y="174" width="540" height="114" rx="12" fill="#1B1620" stroke="#E0242B" stroke-width="1.3"/>
+  <text x="48" y="194" fill="#FF8A5B" font-family="ui-monospace, monospace" font-size="11" font-weight="700">KERNEL: RembrandtGPU.kext (Lilu Plugin)</text>
+
+  <rect x="48" y="204" width="162" height="72" rx="8" fill="#251C24" stroke="#7F1D1D" stroke-width="1"/>
+  <text x="129" y="222" text-anchor="middle" fill="#FCA5A5" font-family="-apple-system, sans-serif" font-size="11.5" font-weight="700">Графика (GC 10.3.3)</text>
+  <text x="129" y="238" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">Golden Regs (Linux 6.6)</text>
+  <text x="129" y="252" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">SDMA0 W+R = 0x242</text>
+  <text x="129" y="266" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">Fast Retire Kick 100us</text>
+
+  <rect x="221" y="204" width="166" height="72" rx="8" fill="#251C24" stroke="#7F1D1D" stroke-width="1"/>
+  <text x="304" y="222" text-anchor="middle" fill="#FCA5A5" font-family="-apple-system, sans-serif" font-size="11.5" font-weight="700">Metal 3 &amp; OpenGL</text>
+  <text x="304" y="238" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">Private: 64KB_R_X + DCC</text>
+  <text x="304" y="252" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">Managed: Linear / UI OK</text>
+  <text x="304" y="266" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">OpenGL Native 64KB_R_X</text>
+
+  <rect x="398" y="204" width="160" height="72" rx="8" fill="#251C24" stroke="#7F1D1D" stroke-width="1"/>
+  <text x="478" y="222" text-anchor="middle" fill="#FCA5A5" font-family="-apple-system, sans-serif" font-size="11.5" font-weight="700">SMU 13 &amp; VCN 3.1</text>
+  <text x="478" y="238" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">PMF / MP1 / PSMU Power</text>
+  <text x="478" y="252" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">STAPM 15..54W + Clocks</text>
+  <text x="478" y="266" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">VCN 3.1.1 Probe (R/O)</text>
+
+  <!-- Framebuffer kext -->
+  <rect x="590" y="174" width="278" height="114" rx="12" fill="#12211D" stroke="#00A86B" stroke-width="1.3"/>
+  <text x="606" y="194" fill="#2EE59D" font-family="ui-monospace, monospace" font-size="11" font-weight="700">KERNEL: RBAMDFramebuffer.kext</text>
+  <rect x="606" y="204" width="246" height="72" rx="8" fill="#162A24" stroke="#065F46" stroke-width="1"/>
+  <text x="729" y="222" text-anchor="middle" fill="#6EE7B7" font-family="-apple-system, sans-serif" font-size="11.5" font-weight="700">Дисплей DCN 3.1.2 (eDP Panel)</text>
+  <text x="729" y="238" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">HW Cursor: HUBP0 + DPP0 CNVC</text>
+  <text x="729" y="252" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">OTG0 VBlank Phase-Lock (0 miss)</text>
+  <text x="729" y="266" text-anchor="middle" fill="#D1D5DB" font-family="ui-monospace, monospace" font-size="9.5">Яркость · Refresh Ladder · Anti-Flicker</text>
+
+  <!-- Layer 3: Silicon -->
+  <line x1="300" y1="288" x2="300" y2="312" stroke="#FF6B35" stroke-width="1.5"/>
+  <line x1="729" y1="288" x2="729" y2="312" stroke="#2EE59D" stroke-width="1.5"/>
+
+  <rect x="32" y="312" width="836" height="54" rx="12" fill="url(#accentRed)" fill-opacity="0.14" stroke="#FF6B35" stroke-width="1.4"/>
+  <text x="450" y="336" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, sans-serif" font-size="14" font-weight="700">
+    AMD Radeon 680M / 660M · Rembrandt RDNA 2 Silicon (1002:1681)
+  </text>
+  <text x="450" y="354" text-anchor="middle" fill="#FDBA74" font-family="ui-monospace, monospace" font-size="11">
+    GC 10.3.3 (12 CU / 6 WGP) · SDMA 5.2.3 · DCN 3.1.2 · SMU 13 (MP1 + Host Bridge SMN) · VCN 3.1.1 · DDR5 Unified Memory
+  </text>
+</svg>
