@@ -19,6 +19,7 @@
 #include "rb_retire.h"   /* 2C2: RB_RETIRE_DRAIN_MAX for the dial's bound */
 #include "rb_smu13.h"    /* Manual GFXCLK range pack/unpack */
 #include "rb_gpuname.h"  /* 2CA: RB_GPUNAME_MAX for the handover buffer */
+#include "rb_board_caps.h" /* Stage 7D: Multi-board ATOMBIOS connector topology */
 
 // 2xx: the one-time migration off the pre-2xw consume-by-overwrite values.
 // Defined with the rest of the arming gate, far below; called from start()
@@ -850,6 +851,50 @@ bool RembrandtGPUPeer::start(IOService *provider) {
                   "installer's VBIOS step, or `sudo tools/efi.sh vbios`.");
         rbgpu_diag_set_num("vbios_src", 0);
 #endif
+        }
+    }
+
+    /* Stage 7D: Parse ATOMBIOS v1.4 DisplayObjectInfo from the active VBIOS
+     * and publish exact board connector wiring (HDMI PHY/HPD/DDC, USB-C DP
+     * PHY/HPD/AUX, eDP PHY) so RBAMDFramebuffer adapts automatically to any
+     * Rembrandt laptop or mini-PC (Lenovo, ASUS, HP, Beelink, Minisforum). */
+    {
+        OSData *activeVbios = OSDynamicCast(OSData, pciDevice->getProperty("ATY,bin_image"));
+        struct rb_board_topology topo;
+        if (activeVbios &&
+            rb_board_parse_dispobj(reinterpret_cast<const uint8_t *>(activeVbios->getBytesNoCopy()),
+                                   activeVbios->getLength(), &topo)) {
+            rbgpu_diag_set_num("board_topo_ok", 1);
+            rbgpu_diag_set_num("board_paths", topo.path_count);
+            if (topo.edp.present) {
+                pciDevice->setProperty("RBGPUEdpPhy", (uint64_t)topo.edp.phy_id, 32);
+                rbgpu_diag_set_num("board_edp_phy", topo.edp.phy_id);
+            }
+            if (topo.hdmi.present) {
+                pciDevice->setProperty("RBGPUHdmiPhy",    (uint64_t)topo.hdmi.phy_id, 32);
+                pciDevice->setProperty("RBGPUHdmiHpd",    (uint64_t)topo.hdmi.hpd_inst, 32);
+                pciDevice->setProperty("RBGPUHdmiHpdSel", (uint64_t)topo.hdmi.hpd_sel, 32);
+                pciDevice->setProperty("RBGPUHdmiDdc",    (uint64_t)topo.hdmi.ddc_idx, 32);
+                pciDevice->setProperty("RBGPUHdmi6Gbps",  (uint64_t)topo.hdmi.hdmi_6gbps, 32);
+                rbgpu_diag_set_num("board_hdmi_phy", topo.hdmi.phy_id);
+                rbgpu_diag_set_num("board_hdmi_hpd", topo.hdmi.hpd_inst);
+                rbgpu_diag_set_num("board_hdmi_ddc", topo.hdmi.ddc_idx);
+                rbgpu_diag_set_num("board_hdmi_6gbps", topo.hdmi.hdmi_6gbps);
+            }
+            if (topo.dp.present) {
+                pciDevice->setProperty("RBGPUDpPhy",  (uint64_t)topo.dp.phy_id, 32);
+                pciDevice->setProperty("RBGPUDpHpd",  (uint64_t)topo.dp.hpd_inst, 32);
+                pciDevice->setProperty("RBGPUDpAux",  (uint64_t)topo.dp.ddc_idx, 32);
+                pciDevice->setProperty("RBGPUDpUsbC", (uint64_t)topo.dp.is_usbc, 32);
+                rbgpu_diag_set_num("board_dp_phy", topo.dp.phy_id);
+                rbgpu_diag_set_num("board_dp_hpd", topo.dp.hpd_inst);
+                rbgpu_diag_set_num("board_dp_aux", topo.dp.ddc_idx);
+                rbgpu_diag_set_num("board_dp_usbc", topo.dp.is_usbc);
+            }
+            rbgpu_log("7D: ATOMBIOS topology: paths=%u edp_phy=%u hdmi(phy=%u hpd=%u ddc=%u 6g=%u) dp(phy=%u hpd=%u aux=%u usbc=%u)",
+                      topo.path_count, topo.edp.phy_id,
+                      topo.hdmi.phy_id, topo.hdmi.hpd_inst, topo.hdmi.ddc_idx, topo.hdmi.hdmi_6gbps,
+                      topo.dp.phy_id, topo.dp.hpd_inst, topo.dp.ddc_idx, topo.dp.is_usbc);
         }
     }
 

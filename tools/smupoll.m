@@ -10,6 +10,11 @@
  *   sudo smupoll ec [quiet|balanced|performance]  # Lenovo VPC0/DYTC thermal mode
  *   sudo smupoll ec conservation|rapid on|off     # Lenovo VPC0/SBMC battery mode
  *   sudo smupoll pm [off|mgcg|3d|gfxoff-on|gfxoff-off] # GC 10.3.3 idle PM control
+ *   sudo smupoll vcn                                   # VCN 3.1.1 live ring & MMHUB24 inspect
+ *   smupoll acpi                                       # ACPI S3 vs S0ix sleep capability
+ *   smupoll ext                                        # External HDMI/DP HPD + EDID probe
+ *   sudo smupoll hdmi [status|off|test|mirror|4k30|4k60|mirror4k] # Pipe 1 HDMI output
+ *   smupoll board                                      # Multi-board ATOMBIOS & VRAM/DRR report
  */
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -643,6 +648,141 @@ int main(int argc, char **argv)
         printf("  EDID valid=%ld  ddc_refuse=%ld  mfg=%s  name=%s  mode=%ldx%ld @ %.3f Hz\n",
                ok, ref, mfg.UTF8String, name.UTF8String, w, h, hz / 1000.0);
         IOObjectRelease(fb);
+        IOObjectRelease(peer);
+        return 0;
+    }
+
+    if (argc >= 2 && strcmp(argv[1], "hdmi") == 0) {
+        io_service_t fb = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RBAMDFramebuffer"));
+        if (!fb) { fprintf(stderr, "RBAMDFramebuffer not found\n"); IOObjectRelease(peer); return 1; }
+        if (argc >= 3 && strcmp(argv[2], "status") != 0) {
+            long mode = -1;
+            if (strcmp(argv[2], "off") == 0 || strcmp(argv[2], "0") == 0)           { mode = 0; }
+            else if (strcmp(argv[2], "test") == 0 || strcmp(argv[2], "1080p") == 0) { mode = 1; }
+            else if (strcmp(argv[2], "mirror") == 0)                                { mode = 2; }
+            else if (strcmp(argv[2], "4k30") == 0)                                  { mode = 3; }
+            else if (strcmp(argv[2], "4k60") == 0)                                  { mode = 4; }
+            else if (strcmp(argv[2], "mirror4k") == 0)                              { mode = 5; }
+            else if (strcmp(argv[2], "bg") == 0)                                    { mode = 6; }
+            if (mode < 0) {
+                fprintf(stderr, "Usage: smupoll hdmi [status|off|test|mirror|4k30|4k60|mirror4k|bg]\n");
+                IOObjectRelease(fb); IOObjectRelease(peer); return 2;
+            }
+            kern_return_t kr = IORegistryEntrySetCFProperties(
+                fb, (__bridge CFDictionaryRef)@{ @"RBFBExtHdmiMode": @(mode) });
+            if (kr != KERN_SUCCESS) {
+                fprintf(stderr, "RBFBExtHdmiMode=%ld returned 0x%x (check RBFBHdmiRefuse/Step)\n", mode, kr);
+            }
+            usleep(120000);
+        }
+        CFMutableDictionaryRef props = NULL;
+        IORegistryEntryCreateCFProperties(fb, &props, kCFAllocatorDefault, 0);
+        NSDictionary *fd = CFBridgingRelease(props);
+        printf("External HDMI Pipe 1 (DCN 3.1.2 Stage 7A):\n");
+        printf("  armed=%ld  active=%ld  mode=%ld  refuse=%ld  step=%ld  calls=%ld\n",
+               [fd[@"RBFBHdmiArmed"] longValue], [fd[@"RBFBHdmiActive"] longValue],
+               [fd[@"RBFBHdmiMode"] longValue], [fd[@"RBFBHdmiRefuse"] longValue],
+               [fd[@"RBFBHdmiStep"] longValue], [fd[@"RBFBHdmiCalls"] longValue]);
+        printf("  timing=%ldx%ld @ %ld Hz (pixclk=%ld kHz)  SCDC=%ld\n",
+               [fd[@"RBFBHdmiActiveWidth"] longValue], [fd[@"RBFBHdmiActiveHeight"] longValue],
+               [fd[@"RBFBHdmiActiveHz"] longValue], [fd[@"RBFBHdmiPixKhz"] longValue],
+               [fd[@"RBFBHdmiScdcOk"] longValue]);
+        printf("  OTG1 frames=%ld->%ld (100ms=%ld -> ~%ld Hz)  H_TOT=%ld V_TOT=%ld  DOM1_PG=0x%lx\n",
+               [fd[@"RBFBHdmiOtgBefore"] longValue], [fd[@"RBFBHdmiOtgAfter"] longValue],
+               [fd[@"RBFBHdmiOtg100ms"] longValue], [fd[@"RBFBHdmiOtg100ms"] longValue] * 10L,
+               [fd[@"RBFBHdmiOtgHTot"] longValue], [fd[@"RBFBHdmiOtgVTot"] longValue],
+               [fd[@"RBFBHdmiDomPg"] unsignedLongValue]);
+        printf("  DCCG PCLK=0x%lx  RESYNC=0x%lx  SYMCLK=0x%lx  DIO_LINKB=0x%lx\n",
+               [fd[@"RBFBHdmiOtgPclkCtl"] unsignedLongValue],
+               [fd[@"RBFBHdmiPllResync"] unsignedLongValue],
+               [fd[@"RBFBHdmiPhySymClk"] unsignedLongValue],
+               [fd[@"RBFBHdmiDioLink"] unsignedLongValue]);
+        printf("  DIG1 FE=0x%lx  BE=0x%lx  BE_EN(afterDMUB=0x%lx now=0x%lx)  mirror_flips=%ld\n",
+               [fd[@"RBFBHdmiDigFeCtl"] unsignedLongValue],
+               [fd[@"RBFBHdmiDigBeCtl"] unsignedLongValue],
+               [fd[@"RBFBHdmiDigBeAfterDmub"] unsignedLongValue],
+               [fd[@"RBFBHdmiDigBeEn"] unsignedLongValue],
+               [fd[@"RBFBHdmiMirrorFlips"] longValue]);
+        NSData *mdiag = fd[@"RBFBHdmiMirrorDiag"];
+        if (mdiag && mdiag.length >= 48) {
+            const uint32_t *m = (const uint32_t *)mdiag.bytes;
+            printf("  PIPE1 COMPBUF=0x%x DET0=0x%x DET1=0x%x HUBP1=0x%x VP0=0x%x CLK=0x%x\n",
+                   m[0], m[1], m[2], m[3], m[4], m[5]);
+            printf("  PIPE1 DPP1=0x%x DSCL1=0x%x MPCC1=0x%x MPCC1_ST=0x%x OUT1=0x%x VTG1=0x%x\n",
+                   m[6], m[7], m[8], m[9], m[10], m[11]);
+            if (mdiag.length >= 64) {
+                printf("  PIPE1 OPPBUF1=0x%x DENORM1=0x%x FLIPCTL1=0x%x INUSE1=0x%x\n",
+                       m[12], m[13], m[14], m[15]);
+            }
+        }
+        NSData *p0diag = fd[@"RBFBHdmiPipe0Diag"];
+        if (p0diag && p0diag.length >= 64) {
+            const uint32_t *p = (const uint32_t *)p0diag.bytes;
+            printf("  PIPE0 HUBP0=0x%x DTO=0x%x DTO0=0x%x DISP=0x%x GSYNC1=0x%x OTG1_ST=0x%x VMFLT=0x%x\n",
+                   p[0], p[1], p[2], p[5], p[3], p[6], p[4]);
+            printf("  PIPE0 OGAM0=0x%x GAMC0=0x%x GMAP0=0x%x FMT0=0x%x BO0=0x%x BO1=0x%x DST0=0x%x PIX=%x/%x\n",
+                   p[7], p[12], p[15], p[13], p[10], p[11], p[14], p[8], p[9]);
+        }
+        IOObjectRelease(fb);
+        IOObjectRelease(peer);
+        return 0;
+    }
+
+    if (argc >= 2 && strcmp(argv[1], "board") == 0) {
+        NSDictionary *d = readDiag(peer);
+        io_service_t fb = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RBAMDFramebuffer"));
+        NSDictionary *fd = nil;
+        if (fb) {
+            CFMutableDictionaryRef props = NULL;
+            if (IORegistryEntryCreateCFProperties(fb, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS && props) {
+                fd = CFBridgingRelease(props);
+            }
+            IOObjectRelease(fb);
+        }
+        unsigned long long vramTotalB = 0, gartTotalB = 0;
+        io_service_t acc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+        if (acc) {
+            CFTypeRef psRef = IORegistryEntryCreateCFProperty(acc, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
+            if (psRef && CFGetTypeID(psRef) == CFDictionaryGetTypeID()) {
+                NSDictionary *ps = CFBridgingRelease(psRef);
+                vramTotalB = [ps[@"vramFreeBytes"] unsignedLongLongValue] +
+                             [ps[@"inUseVidMemoryBytes"] unsignedLongLongValue];
+                gartTotalB = [ps[@"gartSizeBytes"] unsignedLongLongValue];
+            } else if (psRef) {
+                CFRelease(psRef);
+            }
+            IOObjectRelease(acc);
+        }
+        long bOk    = getNum(d, @"board_topo_ok", 0);
+        long bPaths = getNum(d, @"board_paths", 0);
+        long edpPhy = getNum(d, @"board_edp_phy", -1);
+        long hPhy   = getNum(d, @"board_hdmi_phy", -1);
+        long hHpd   = getNum(d, @"board_hdmi_hpd", -1);
+        long hDdc   = getNum(d, @"board_hdmi_ddc", -1);
+        long h6g    = getNum(d, @"board_hdmi_6gbps", 0);
+        long dPhy   = getNum(d, @"board_dp_phy", -1);
+        long dHpd   = getNum(d, @"board_dp_hpd", -1);
+        long dAux   = getNum(d, @"board_dp_aux", -1);
+        long dUsbc  = getNum(d, @"board_dp_usbc", 0);
+        long cu     = getNum(d, @"gpuname_cu", 0);
+        long stapm  = getNum(d, @"smu_stapm_opn_w", 0);
+        long pw     = getNum(d, @"agdc_tim_h", 0);
+        long ph     = getNum(d, @"agdc_tim_v", 0);
+        long hzM    = [fd[@"RBFBVBLModeMhz"] longValue];
+        long drrElig = (hzM >= 90000) ? 1 : 0;
+        unsigned long long vramMb = (vramTotalB + (1ull << 19)) >> 20;
+        unsigned long long gartMb = (gartTotalB + (1ull << 19)) >> 20;
+        printf("Multi-Board Portability & Capabilities (Stage 7D):\n");
+        printf("  Silicon    : %ld CUs  StapmOpnLimit=%ld W  VRAM=%llu MB  GART=%llu MB\n",
+               cu, stapm, vramMb, gartMb);
+        printf("  ATOMBIOS   : DisplayObjectInfo ok=%ld  paths=%ld  (IdeaPad fallback if ok=0)\n", bOk, bPaths);
+        printf("  eDP Panel  : PHY=%ld  mode=%ldx%ld @ %.3f Hz  high-refresh DRR eligible=%ld\n",
+               edpPhy, pw, ph, hzM / 1000.0, drrElig);
+        printf("  HDMI-A     : PHY=%ld  HPD=%ld  DDC=%ld  HDMI2.0_6Gbps=%ld\n", hPhy, hHpd, hDdc, h6g);
+        printf("  DisplayPort: PHY=%ld  HPD=%ld  AUX=%ld  USB-C=%ld\n", dPhy, dHpd, dAux, dUsbc);
+        printf("  Sleep Truth: S3=%ld  S0ix=%ld  |  VCN booted=%ld  HDMI armed=%ld\n",
+               getNum(d, @"acpi_s3_supported", 0), getNum(d, @"acpi_s0ix", 0),
+               getNum(d, @"vcn_booted", 0), [fd[@"RBFBHdmiArmed"] longValue]);
         IOObjectRelease(peer);
         return 0;
     }

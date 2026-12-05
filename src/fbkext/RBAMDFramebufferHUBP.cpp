@@ -695,6 +695,9 @@ void RBAMDFramebuffer::hubpProgram(uint64_t mc)
         (uint32_t)(mc >> 32);
     hubpRegs[kRbDmuSeg2 + rb_hubp_dw(hubpIndex, RB_HUBP_REG_ADDR)] =
         (uint32_t)mc;
+    if (hdmiMirrorOn) {
+        hdmiMirrorFlip(mc);
+    }
 
     /* 2xn: the window in which getAttribute('amtr') may answer NotReady.
      * Two periods, because the address latches at the NEXT VUPDATE (2xk read

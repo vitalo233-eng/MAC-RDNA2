@@ -1476,9 +1476,55 @@ private:
     bool               ddcReadChunk(uint32_t ddcIdx, uint8_t addr7,
                                     uint8_t regOff, uint8_t *dst,
                                     uint32_t chunkLen);
+    bool               ddcWriteByte(uint32_t ddcIdx, uint8_t addr7,
+                                    uint8_t regOff, uint8_t val);
     bool               ddcReadEdid(uint32_t ddcIdx, uint32_t block);
     void               extProbeNow(bool allowBusRead);
     void               extPublish(void);
+
+    /* Stage 7A: External HDMI-A (Pipe 1 / DIG1 / PHY1 / OTG1 / DPG1 / HUBP1). */
+    bool               hdmiArmed;
+    bool               hdmiActive;
+    bool               hdmiMirrorOn;
+    uint32_t           hdmiRunMode;
+    uint32_t           hdmiRefuse;
+    uint32_t           hdmiStep;
+    uint32_t           hdmiOtgBefore;
+    uint32_t           hdmiOtgAfter;
+    uint32_t           hdmiOtg100ms;
+    uint32_t           hdmiDomPg;
+    uint32_t           hdmiOtgPclkCtl;
+    uint32_t           hdmiPllResync;
+    uint32_t           hdmiPhySymClk;
+    uint32_t           hdmiDioLink;
+    uint32_t           hdmiDigFeCtl;
+    uint32_t           hdmiDigBeCtl;
+    uint32_t           hdmiDigBeAfterDmub;
+    uint32_t           hdmiDigBeEn;
+    uint32_t           hdmiOtgHTot;
+    uint32_t           hdmiOtgVTot;
+    uint32_t           hdmiScdcOk;
+    uint32_t           hdmiActiveW;
+    uint32_t           hdmiActiveH;
+    uint32_t           hdmiActiveHz;
+    uint32_t           hdmiPixKhz;
+    uint32_t           hdmiMirrorDiag[16];
+    uint32_t           hdmiPipe0Diag[16];
+    uint64_t           hdmiCalls;
+    uint64_t           hdmiMirrorFlips;
+    void               hdmiReset(void);
+    uint32_t           hdmiDmubSend(const uint8_t *cmd);
+    void               hdmiWriteAviInfoframe(volatile uint32_t *regs, uint8_t vic);
+    uint32_t           hdmiEnable(uint32_t runMode);
+    uint32_t           hdmiDisable(void);
+    void               hdmiMirrorFlip(uint64_t mcAddr);
+    void               hdmiMirrorCursorAttrs(uint64_t mcAddr, uint32_t sizeReg,
+                                             uint32_t settingsReg, uint32_t ctlReg,
+                                             uint32_t cnvcReg);
+    void               hdmiMirrorCursorPos(uint32_t ctlReg, uint32_t posReg,
+                                           uint32_t hotReg, uint32_t dstOffReg,
+                                           uint32_t cnvcReg);
+    void               hdmiPublish(void);
     bool blSetup(void);
     void blTeardown(void);
     /* 2y0: lives in RBAMDBacklightParams.cpp beside the class it creates. */

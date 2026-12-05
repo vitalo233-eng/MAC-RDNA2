@@ -518,6 +518,8 @@ bool RBAMDFramebuffer::start(IOService *provider)
     dispS3Armed    = argOn("-rbgpus3");
     ddcReset();
     ddcArmed       = argOn("-rbgpufbhdmi");
+    hdmiReset();
+    hdmiArmed      = ddcArmed;
     hubpMax = 0;
     hubpRejectAddr = 0;
     hubpRejectWhy = 0;
@@ -1386,6 +1388,7 @@ void RBAMDFramebuffer::stop(IOService *provider)
         vblKickCall = nullptr;
     }
     vblRunning = false;
+    if (hdmiActive) { (void)hdmiDisable(); }
     crumb(8);   /* stop() entered - a clean teardown, not a crash */
     crumbOn = false;            /* no writes once the object is going away */
     OSSafeReleaseNULL(nvram);

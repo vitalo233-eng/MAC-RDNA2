@@ -545,8 +545,9 @@ void RBAMDFramebuffer::publishVBLState(void)
     if (auxEdidBytes > 0) {
         setProperty("RBFBEdid", auxEdidData, (unsigned int)auxEdidBytes);
     }
-    /* Stage 6B: External HDMI (HPD1/DDC2) & USB-C DP (HPD2/AUX2) summary. */
+    /* Stage 6B/7A: External HDMI (HPD1/DDC2/Pipe1) & USB-C DP (HPD2/AUX2) summary. */
     extPublish();
+    hdmiPublish();
     setProperty("RBFBHubpOtg1", hubpOtgCtl1, 32);
     setProperty("RBFBHubpOtg2", hubpOtgCtl2, 32);
     setProperty("RBFBHubpOtg3", hubpOtgCtl3, 32);
@@ -2186,6 +2187,17 @@ IOReturn RBAMDFramebuffer::setProperties(OSObject *props)
             extProbeNow(p->unsigned32BitValue() != 0);
             publishVBLState();
             return kIOReturnSuccess;
+        }
+    }
+    /* Stage 7A: External HDMI Pipe 1 output trigger (0=off, 1=1080p bars,
+     * 2=1080p mirror, 3=4K30 bars, 4=4K60 bars, 5=4K30 mirror). Opt-in -rbgpufbhdmi. */
+    {
+        OSNumber *hm = OSDynamicCast(OSNumber, dict->getObject("RBFBExtHdmiMode"));
+        if (hm) {
+            const uint32_t mode = hm->unsigned32BitValue();
+            const uint32_t rc = hdmiEnable(mode);
+            hdmiPublish();
+            return (rc == 0u) ? kIOReturnSuccess : kIOReturnNotPermitted;
         }
     }
     {

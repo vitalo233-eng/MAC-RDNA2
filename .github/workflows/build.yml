@@ -13,9 +13,9 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: 'Release tag (e.g. v1.4.0, used when publish_release=true)'
+        description: 'Release tag (e.g. v1.5.0, used when publish_release=true)'
         type: string
-        default: 'v1.4.0'
+        default: 'v1.5.0'
 
 permissions:
   contents: write

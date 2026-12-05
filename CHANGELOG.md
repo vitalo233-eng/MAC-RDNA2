@@ -4,6 +4,53 @@
 
 ---
 
+## v1.5.0
+
+### Что нового и улучшено (RU)
+
+- **Внешний HDMI-A конвейер DCN 3.1.2 (Этап 7A — opt-in `-rbgpufbhdmi`, экспериментальный вывод рабочего стола):**
+  - Реализован полный стек вывода на второй конвейер **Pipe 1 / OTG1 / DIG1 / UNIPHY_B (`PHY 1`)** (`src/common/rb_hdmi.h`, `src/fbkext/RBAMDFramebufferHDMI.cpp`, `src/fbkext/RBAMDFramebufferDDC.cpp`) со строгим отказом при попытке затронуть встроенный экран eDP (`Pipe 0`).
+  - В `RBAMDFramebufferDMUB.cpp` добавлен автоматический выбор **`REGION4` (`0x80000000`, `win 7`)** для DMCUB `INBOX1`: штатный DMCUB из UEFI GOP самостоятельно исполняет `DOMAIN_CONTROL`, `SET_PIXEL_CLOCK`, `DIGX_ENCODER_CONTROL` и `DIG1_TRANSMITTER_CONTROL` без внешней перепрошивки DMCUB.
+  - Реализовано повторное подключение DIO-потока после `DIG1_TRANSMITTER_CONTROL` (`DIG1_BE_CNTL`, `DIG1_CLOCK_PATTERN = 0x1F`, ожидание `DIG_SYMCLK_FE_ON`, сброс FIFO `DIG_START`, питание `VPG1` SRAM + CEA-861 AVI InfoFrame), а также запись **HDMI 2.0 SCDC** по I2C (`0x54:0x20 = 0x03`, >= 340 МГц).
+  - **Живые результаты на реальном телевизоре (LG `webOS TV`, `3840×2160 @ 60 Hz`):**
+    - **1080p@60 (`148.5 МГц`) `DPG1` тестовый паттерн (`smupoll hdmi test`):** визуально подтверждён на экране ТВ (`RESYNC = 0x103`, `DCCG PCLK = 0x80000000`, `DIG1 FE = 0x1000001`, `BE = 0x10030200`, `BE_EN = 0x101`, `DIO_FIFO_ERROR = 0`).
+    - **4K@30 (`297 МГц`) и 4K@60 HDMI 2.0 (`594 МГц`, `SCDC = 1`):** подтверждён аппаратный захват PLL / DIG1 / OTG1 / SCDC I2C (`smupoll hdmi 4k30` / `4k60`).
+    - **Живое зеркалирование рабочего стола (`smupoll hdmi mirror`, экспериментально):** живой рабочий стол macOS уже выводится на внешний экран по `HUBP1 → DPP1 → MPCC1 → OPP1 → ODM1 → OTG1` (`2334` живых flip'а WindowServer, `PIX1 = 0xd7d0c4c0`, `GSYNC1 = 0x104104`, `VMFLT = 0`); добавлены исправления под underflow/сдвиг и оттенок (`DPPCLK1` без делителя DTO на полном `DISPCLK`, HDMI-тайминг `HUBPREQ1_BLANK_OFFSET_0`, чистый 8bpc RGB bypass на `CM1 / MPCC_OGAM1 / FMT1`, ожидает финальной визуальной проверки).
+    - *Важно:* перед перезагрузкой обязательно выключать HDMI командой `sudo smupoll hdmi off` (`RBFBHdmiActive = No`).
+- **VCN 3.1.1 Pro — 10-bit HDR, Zero-Copy Metal и Multi-Stream 4K (Этап 7B — подтверждено на железе):**
+  - Новый бенчмарк `tools/vcnbench.m` (`make vcnbench`) с живой проверкой на Radeon 680M (`0` `gpuRestart`, `vmf_status = 0`, возврат в DPG-сон `0x901`):
+    - **HEVC Main10 10-bit (`P010`) HDR HW Decode:** **175.7 fps** (1080p) / **93.7 fps** (4K)
+    - **Zero-Copy `CVMetalTextureCache` (VCN → Metal 3):** **223 fps** (1080p) / **117 fps** (4K)
+    - **4× параллельных потока 4K H.264 HW Decode:** **164.2 агрегированных fps** одновременно
+  - В `MAC-RDNA2.app` добавлен переключатель пользовательских настроек **AppleGVA** (`gvaForceAMD*`) в один клик.
+- **3D / Игры и умный адаптивный Auto-Boost (Этап 7C — подтверждено на железе):**
+  - Реализован **Smart Auto-Boost** (`src/common/rb_autoboost.h`, `macrdna2-daemon`, `MAC-RDNA2.app`): автоматический разгон `GFXCLK` и STAPM/PPT под 3D-нагрузкой с гистерезисом, температурным предохранителем, ограничением OPN (`<= 54 Вт`) и автоматической уступкой при воспроизведении видео VCN и во время Display Sleep.
+  - Добавлены инструменты верификации 3D-стека: `tools/mtlfmtbench.m` (`make mtlfmtbench` — Metal 3 тайлинг форматов и масштабирование GTT 4–5 ГБ) и `tools/glbench.m` (`make glbench` — OpenGL 4.1 3D FBO + `MSAA 4x`).
+- **Мультиплатная переносимость через ATOMBIOS v1.4 (Этап 7D — подтверждено на железе):**
+  - Реализован динамический парсер **`ATOMBIOS v1.4 DisplayObjectInfo`** (`src/common/rb_board_caps.h`): автоматически определяет привязку `PHY / HPD / DDC / AUX` и поддержку HDMI 2.0 6 Gbps для разных ноутбуков и мини-ПК на Rembrandt (с fallback на Lenovo IdeaPad).
+  - `RembrandtGPUPeer` публикует топологию платы в `IORegistry`, а `RBAMDFramebufferDDC` и `RBAMDFramebufferHDMI` используют её динамически.
+  - Новые команды `smupoll board`, `smupoll hdmi`, скрипт установки `tools/stage_v150.sh`, обновлённое приложение **`MAC-RDNA2.app` v1.5.0** и новые unit-тесты `make hosttest` (`autoboost_test`, `hdmi_test`, `board_caps_test`).
+
+### What's New & Improved (EN)
+
+- **DCN 3.1.2 External HDMI-A Output Engine (Stage 7A — opt-in `-rbgpufbhdmi`, experimental desktop mirror):**
+  - Full Pipe 1 / OTG1 / DIG1 / UNIPHY_B (`PHY 1`) bring-up engine (`src/common/rb_hdmi.h`, `src/fbkext/RBAMDFramebufferHDMI.cpp`, `src/fbkext/RBAMDFramebufferDDC.cpp`) with strict Pipe 0 (eDP panel) protection guards.
+  - Automatic DMCUB `INBOX1` `REGION4` (`0x80000000`, `win 7`) selection in `RBAMDFramebufferDMUB.cpp` — UEFI GOP's native DMCUB executes Pipe 1 HDMI commands with zero external DMCUB flashing.
+  - Post-transmitter DIO stream connect (`DIG1_BE_CNTL`, `DIG1_CLOCK_PATTERN=0x1F`, `DIG_SYMCLK_FE_ON`, `DIG_START`, `VPG1` SRAM power + CEA-861 AVI InfoFrame) and HDMI 2.0 SCDC I2C write (`0x54:0x20=0x03`, >= 340 MHz).
+  - **Live Silicon Results (LG `webOS TV` `3840×2160 @ 60 Hz`):**
+    - **1080p@60 `DPG1` RGB test pattern (`smupoll hdmi test`):** visually confirmed on TV (`RESYNC=0x103`, `DIG1 FE=0x1000001`, `BE=0x10030200`, `BE_EN=0x101`, `DIO_FIFO_ERROR=0`).
+    - **4K@30 (`297 MHz`) & 4K@60 HDMI 2.0 (`594 MHz`, `SCDC=1`):** hardware PLL/DIG/OTG/SCDC lock verified.
+    - **Live 1080p@60 Desktop Mirror (`smupoll hdmi mirror`, experimental):** live macOS desktop rendered on external TV (`2,334` live WindowServer flips, `PIX1=0xd7d0c4c0`, `GSYNC1=0x104104`, `VMFLT=0`); includes full-speed `DPPCLK1` bypass, HDMI `HUBPREQ1_BLANK_OFFSET_0`, and pure 8bpc RGB bypass on `CM1 / MPCC_OGAM1 / FMT1` to eliminate underflow shift/tint seen in initial test (awaiting final visual check).
+    - *Note:* always run `sudo smupoll hdmi off` (`RBFBHdmiActive = No`) before reboot/shutdown.
+- **VCN 3.1.1 Pro — 10-bit HDR, Zero-Copy Metal & Multi-Stream 4K (Stage 7B — live-verified):**
+  - New `tools/vcnbench.m` (`make vcnbench`): **HEVC Main10 (`P010`) HDR HW Decode** **175.7 fps** (1080p) / **93.7 fps** (4K), **Zero-Copy `CVMetalTextureCache`** **223 fps** (1080p) / **117 fps** (4K), **4× Concurrent 4K H.264 HW Decode** **164.2 aggregate fps**, plus one-click **AppleGVA** toggle in `MAC-RDNA2.app`.
+- **3D / Gaming & Smart Load-Adaptive Auto-Boost (Stage 7C — live-verified):**
+  - **Smart Auto-Boost** (`src/common/rb_autoboost.h`, `macrdna2-daemon`, `MAC-RDNA2.app`) with hysteresis, OPN clamp (`<= 54 W`), thermal backoff, and automatic VCN / Display Sleep yield, plus `tools/mtlfmtbench.m` and `tools/glbench.m`.
+- **Multi-Board ATOMBIOS v1.4 Topology Portability (Stage 7D — live-verified):**
+  - Dynamic `DisplayObjectInfo` parser (`src/common/rb_board_caps.h`) feeding `RembrandtGPUPeer` → `RBAMDFramebufferDDC/HDMI`, new `smupoll board` / `smupoll hdmi`, `MAC-RDNA2.app` v1.5.0, `tools/stage_v150.sh`, and expanded `make hosttest` (`autoboost_test`, `hdmi_test`, `board_caps_test`).
+
+---
+
 ## v1.4.0
 
 ### Что нового и улучшено (RU)

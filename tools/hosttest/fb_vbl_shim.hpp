@@ -370,6 +370,8 @@ public:
     uint32_t otgLive[4]={0,0,0,0};
     void auxSample(void) {}
     void extPublish(void) {}
+    void hdmiPublish(void) {}
+    uint32_t hdmiEnable(uint32_t) { return 0; }
     /* 2C0: the RDPCSTX PHY survey. Mirrored here because
      * RBAMDFramebufferVBL.cpp compiles into the hosttest and publishes
      * these - the 2B1 lesson, which cost three separate build breaks in one

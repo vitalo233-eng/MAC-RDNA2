@@ -73,6 +73,9 @@ int dcn_addr_tests(void);
 int acpi_s3_tests(void);
 int ddc_tests(void);
 int mmhub23_tests(void);
+int run_autoboost_tests(void);
+int run_hdmi_tests(void);
+int run_board_caps_tests(void);
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("  FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -938,6 +941,9 @@ int main(int argc, char **argv)
     failures += acpi_s3_tests();
     failures += ddc_tests();
     failures += mmhub23_tests();
+    failures += run_autoboost_tests();
+    failures += run_hdmi_tests();
+    failures += run_board_caps_tests();
     test_fuzz();
 
     if (failures) {

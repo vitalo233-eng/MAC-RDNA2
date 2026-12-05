@@ -113,6 +113,14 @@ struct GPUSnapshot: Sendable {
     var vcnPmStubbed: Int = 0
     var mmhub23PtbFixed: Bool = false
 
+    // Stage 7C: Smart Load-Adaptive Auto-Boost
+    var autoBoostOn: Bool = false
+    var autoBoostState: Int = 0       // 0=idle, 1=boost, 2=thermal, 3=dispoff
+    var autoBoostTargetW: Int = 45
+    var autoBoostActiveW: Int = 0
+    var autoBoostTriggers: Int = 0
+    var autoBoostThermal: Int = 0
+
     // Stage 6D: ACPI S3 vs S0ix hardware truth & S3 unlock state
     var acpiFadtOk: Bool = false
     var acpiFadtFlags: UInt32 = 0
@@ -132,6 +140,13 @@ struct GPUSnapshot: Sendable {
     var extPrefH: Int = 0
     var extPrefHzMilli: Int = 0
     var extMonitorName: String = ""
+
+    // Stage 7A: External HDMI Pipe 1 video output (opt-in -rbgpufbhdmi)
+    var hdmiArmed: Bool = false
+    var hdmiActive: Bool = false
+    var hdmiMode: Int = 0
+    var hdmiRefuse: Int = 0
+    var hdmiStep: Int = 0
 
     // Stage 5A: Lenovo EC VPC0/DYTC thermal profile (on-demand only, never polled)
     var ecPresent: Bool = false
@@ -356,6 +371,13 @@ struct GPUSnapshot: Sendable {
         s.vcnPmStubbed = num("vcn_pm_stubbed")
         s.mmhub23PtbFixed = num("mmhub23_ptb_fixed") != 0
 
+        s.autoBoostOn = num("autoboost_on") != 0
+        s.autoBoostState = num("autoboost_state")
+        s.autoBoostTargetW = num("autoboost_target_w", 45)
+        s.autoBoostActiveW = num("autoboost_active_w")
+        s.autoBoostTriggers = num("autoboost_triggers")
+        s.autoBoostThermal = num("autoboost_thermal")
+
         s.acpiFadtOk = num("acpi_fadt_ok") != 0
         s.acpiFadtFlags = UInt32(truncatingIfNeeded: num("acpi_fadt_flags"))
         s.acpiS0ix = num("acpi_s0ix") != 0
@@ -373,6 +395,12 @@ struct GPUSnapshot: Sendable {
         s.extPrefH = num("ext_pref_h")
         s.extPrefHzMilli = num("ext_pref_hz_mhz")
         s.extMonitorName = (obj["ext_monitor_name"] as? String) ?? ""
+
+        s.hdmiArmed = num("hdmi_armed") != 0
+        s.hdmiActive = num("hdmi_active") != 0
+        s.hdmiMode = num("hdmi_mode")
+        s.hdmiRefuse = num("hdmi_refuse")
+        s.hdmiStep = num("hdmi_step")
 
         s.ecPresent = num("ec_present") != 0
         s.ecDytcOk = num("ec_dytc_ok") != 0
@@ -520,7 +548,42 @@ final class GPUModel: ObservableObject {
     @Published var manualMax: Double = 2200
     @Published var kickSlider: Double = 200
     @Published var powerSliderW: Double = 35
+    @Published var appleGvaAmdForced: Bool = false
     private var slidersInitialized = false
+
+    private static let appleGvaDomain = "com.apple.AppleGVA" as CFString
+    private static let appleGvaKeys: [CFString] = [
+        "gvaForceAMDAVCDecode" as CFString,
+        "gvaForceAMDHEVCDecode" as CFString,
+        "gvaForceAMDAVCEncode" as CFString,
+        "gvaForceAMDKE" as CFString
+    ]
+
+    func refreshAppleGvaState() {
+        var allOn = true
+        for k in Self.appleGvaKeys {
+            guard let v = CFPreferencesCopyAppValue(k, Self.appleGvaDomain) else {
+                allOn = false
+                break
+            }
+            if let b = v as? Bool {
+                if !b { allOn = false; break }
+            } else if let n = v as? NSNumber {
+                if n.intValue == 0 { allOn = false; break }
+            } else {
+                allOn = false; break
+            }
+        }
+        appleGvaAmdForced = allOn
+    }
+
+    func setAppleGvaAmdForced(_ on: Bool) {
+        for k in Self.appleGvaKeys {
+            CFPreferencesSetAppValue(k, on ? kCFBooleanTrue : nil, Self.appleGvaDomain)
+        }
+        CFPreferencesAppSynchronize(Self.appleGvaDomain)
+        refreshAppleGvaState()
+    }
 
     @Published var showMenuBarItem: Bool {
         didSet {
@@ -605,6 +668,7 @@ final class GPUModel: ObservableObject {
             self.language = .auto
         }
         self.launchAtLogin = FileManager.default.fileExists(atPath: Self.launchAgentURL.path)
+        self.refreshAppleGvaState()
 
         sendCommand("STATUS", showBusy: false) { [weak self] ok in
             guard let self else { return }
@@ -750,6 +814,17 @@ final class GPUModel: ObservableObject {
         sendCommand("EXT_PROBE", showBusy: true)
     }
 
+    func setHdmiMode(_ mode: Int) {
+        sendCommand("HDMI_MODE \(mode)", showBusy: true)
+    }
+
+    func setAutoBoost(_ on: Bool, targetW: Int? = nil) {
+        let w = targetW ?? (snap.autoBoostTargetW > 0 ? snap.autoBoostTargetW : 45)
+        UserDefaults.standard.set(on, forKey: "savedAutoBoostOn")
+        UserDefaults.standard.set(w, forKey: "savedAutoBoostW")
+        sendCommand("AUTOBOOST \(on ? 1 : 0) \(w)", showBusy: true)
+    }
+
     func applyPresetQuiet() {
         UserDefaults.standard.set(false, forKey: "savedManual")
         UserDefaults.standard.set(2, forKey: "savedPerf")
@@ -867,6 +942,13 @@ final class GPUModel: ObservableObject {
             let pm = ud.integer(forKey: "savedPmMode")
             if pm >= 0 && pm <= 2 && pm != snap.pmMode { cmds.append("PM_MODE \(pm)") }
         }
+        if ud.object(forKey: "savedAutoBoostOn") != nil {
+            let ab = ud.bool(forKey: "savedAutoBoostOn")
+            let abW = ud.integer(forKey: "savedAutoBoostW")
+            let w = (abW >= 25 && abW <= 54) ? abW : 45
+            if ab { cmds.append("AUTOBOOST 1 \(w)") }
+        }
+        refreshAppleGvaState()
         if cmds.isEmpty { pollNow() } else { runSequence(cmds) }
     }
 
@@ -1419,6 +1501,51 @@ struct MainWindowView: View {
                     .font(.system(size: 10))
                     .foregroundStyle(.orange)
             }
+
+            Divider().opacity(0.4)
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Toggle(model.t("Умный Auto-Boost под 3D/видео", "Smart 3D/Video Auto-Boost"), isOn: Binding(
+                        get: { model.snap.autoBoostOn },
+                        set: { model.setAutoBoost($0) }
+                    ))
+                    .font(.system(size: 11.5))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(model.busy || !model.connected)
+                    Spacer()
+                    if model.snap.autoBoostOn {
+                        let stText: String = {
+                            switch model.snap.autoBoostState {
+                            case 1: return "BOOST \(model.snap.autoBoostActiveW)\(wUnit)"
+                            case 2: return model.t("Охлажд. \(model.snap.autoBoostActiveW)\(wUnit)", "Thermal \(model.snap.autoBoostActiveW)\(wUnit)")
+                            case 3: return model.t("Сон", "Sleep")
+                            default: return model.t("Ожид.", "Idle")
+                            }
+                        }()
+                        optPill(stText, active: model.snap.autoBoostState == 1)
+                    }
+                }
+                if model.snap.autoBoostOn {
+                    HStack(spacing: 6) {
+                        Text(model.t("Цель:", "Target:"))
+                            .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        ForEach([35, 45, min(54, maxW)].reduce(into: [Int]()) { arr, v in
+                            if v >= 25 && v <= maxW && !arr.contains(v) { arr.append(v) }
+                        }, id: \.self) { w in
+                            modeChip("\(w) \(wUnit)", active: model.snap.autoBoostTargetW == w) {
+                                model.setAutoBoost(true, targetW: w)
+                            }
+                        }
+                        Spacer()
+                        Text("×\(model.snap.autoBoostTriggers)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    .disabled(model.busy || !model.connected)
+                }
+            }
         }
     }
 
@@ -1498,6 +1625,20 @@ struct MainWindowView: View {
                     Button(model.t("Тест", "Probe")) { model.inspectVcn() }
                         .controlSize(.mini)
                         .disabled(model.busy || !model.connected)
+                }
+
+                HStack {
+                    Toggle(model.t("AppleGVA AMD Video (iMac SMBIOS)", "AppleGVA AMD Video (iMac SMBIOS)"), isOn: Binding(
+                        get: { model.appleGvaAmdForced },
+                        set: { model.setAppleGvaAmdForced($0) }
+                    ))
+                    .font(.system(size: 11.5))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    Spacer()
+                    Text(model.appleGvaAmdForced ? "H.264/HEVC" : model.t("Авто", "Auto"))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(model.appleGvaAmdForced ? .green : .secondary)
                 }
             }
         }
@@ -1720,6 +1861,24 @@ struct MainWindowView: View {
                     Button(model.t("Опрос", "Probe")) { model.probeExtDisplay() }
                         .controlSize(.mini)
                         .disabled(model.busy || !model.connected)
+                }
+
+                if model.snap.hdmiArmed && model.snap.extHdmi {
+                    HStack(spacing: 5) {
+                        Text("HDMI Pipe 1:")
+                            .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        modeChip(model.t("Выкл", "Off"), active: !model.snap.hdmiActive) { model.setHdmiMode(0) }
+                        modeChip("1080p", active: model.snap.hdmiActive && model.snap.hdmiMode == 1) { model.setHdmiMode(1) }
+                        modeChip(model.t("Зеркало", "Mirror"), active: model.snap.hdmiActive && model.snap.hdmiMode == 2) { model.setHdmiMode(2) }
+                        modeChip("4K30", active: model.snap.hdmiActive && model.snap.hdmiMode == 3) { model.setHdmiMode(3) }
+                        Spacer()
+                        if model.snap.hdmiRefuse != 0 {
+                            Text("rc=\(model.snap.hdmiRefuse)/s\(model.snap.hdmiStep)")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .disabled(model.busy || !model.connected)
                 }
             }
             .disabled(model.busy || !model.connected || !model.snap.fbFound)

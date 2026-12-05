@@ -16,7 +16,15 @@
 #include "rb_ddc.h"
 #include "rb_hpd.h"
 #include <IOKit/IOLib.h>
+#include <IOKit/pci/IOPCIDevice.h>
 #include <string.h>
+
+static uint32_t ddcPciPropU32(IOPCIDevice *pci, const char *key, uint32_t dflt)
+{
+    if (!pci || !key) { return dflt; }
+    OSNumber *n = OSDynamicCast(OSNumber, pci->getProperty(key));
+    return n ? n->unsigned32BitValue() : dflt;
+}
 
 static const uint32_t kRbDmuSeg2Ddc = 0x34c0u;
 
@@ -190,6 +198,104 @@ bool RBAMDFramebuffer::ddcReadChunk(uint32_t ddcIdx, uint8_t addr7,
     return ok;
 }
 
+/* Perform one atomic HW I2C write of [regOff, val] to 7-bit I2C slave `addr7`
+ * (e.g. HDMI 2.0 SCDC 0x54 reg 0x20 = 0x03 for 4K60 scrambling). */
+bool RBAMDFramebuffer::ddcWriteByte(uint32_t ddcIdx, uint8_t addr7,
+                                    uint8_t regOff, uint8_t val)
+{
+    if (ddcIdx >= RB_DDC_COUNT) { return false; }
+    volatile uint32_t *regs = blRegs ? blRegs : hubpRegs;
+    IOMemoryMap *map = blRegs ? blMap : hubpMap;
+    if (!regs || !map) { return false; }
+    const uint32_t maxDw = kRbDmuSeg2Ddc + RB_DDC_REG_DIO_MEM_PWR_CTRL;
+    if (((uint64_t)(maxDw + 1u) * 4ull) > (uint64_t)map->getLength()) {
+        return false;
+    }
+
+    const uint32_t dwCtrl    = kRbDmuSeg2Ddc + RB_DDC_REG_CONTROL;
+    const uint32_t dwArb     = kRbDmuSeg2Ddc + RB_DDC_REG_ARBITRATION;
+    const uint32_t dwInt     = kRbDmuSeg2Ddc + RB_DDC_REG_INT_CONTROL;
+    const uint32_t dwStat    = kRbDmuSeg2Ddc + RB_DDC_REG_SW_STATUS;
+    const uint32_t dwSpeed   = kRbDmuSeg2Ddc + rb_ddc_speed_dw(ddcIdx);
+    const uint32_t dwSetup   = kRbDmuSeg2Ddc + rb_ddc_setup_dw(ddcIdx);
+    const uint32_t dwX0      = kRbDmuSeg2Ddc + RB_DDC_REG_TRANSACTION0;
+    const uint32_t dwData    = kRbDmuSeg2Ddc + RB_DDC_REG_DATA;
+    const uint32_t dwPwrStat = kRbDmuSeg2Ddc + RB_DDC_REG_DIO_MEM_PWR_STATUS;
+    const uint32_t dwPwrCtrl = kRbDmuSeg2Ddc + RB_DDC_REG_DIO_MEM_PWR_CTRL;
+
+    const uint32_t arb0 = regs[dwArb];
+    if (!rb_ddc_may_acquire(arb0)) { return false; }
+
+    const uint32_t pwrCtrl0 = regs[dwPwrCtrl];
+    if (pwrCtrl0 & RB_DDC_DIO_I2C_LIGHT_SLEEP_FRC) {
+        regs[dwPwrCtrl] = pwrCtrl0 & ~RB_DDC_DIO_I2C_LIGHT_SLEEP_FRC;
+        for (unsigned w = 0; w < 10u; w++) {
+            if ((regs[dwPwrStat] & RB_DDC_DIO_I2C_MEM_PWR_STATE) == 0u) { break; }
+            IODelay(5);
+        }
+    }
+
+    regs[dwArb] = arb0 | RB_DDC_ARB_SW_USE_REQ;
+    IODelay(10);
+
+    bool ok = false;
+    do {
+        if ((regs[dwStat] & RB_DDC_STAT_SW_STATUS_MASK) == RB_DDC_STAT_USED_BY_SW) {
+            regs[dwCtrl] = rb_ddc_ctrl_word(ddcIdx, 1u, 0, 1) | RB_DDC_CTRL_SOFT_RESET;
+            IODelay(10);
+        }
+        regs[dwCtrl] = rb_ddc_ctrl_word(ddcIdx, 1u, 0, 1);
+        regs[dwInt]  = RB_DDC_INT_SW_DONE_ACK;
+
+        uint32_t spd = regs[dwSpeed];
+        if ((spd & RB_DDC_SPEED_PRESCALE_MASK) == 0u) {
+            spd = (60u << RB_DDC_SPEED_PRESCALE_SHIFT) | (2u << RB_DDC_SPEED_START_STOP_SHIFT) | 2u;
+            regs[dwSpeed] = spd;
+        }
+        uint32_t setup = regs[dwSetup];
+        setup &= ~(RB_DDC_SETUP_DATA_DRIVE_EN | RB_DDC_SETUP_CLK_DRIVE_EN |
+                   RB_DDC_SETUP_DATA_DRIVE_SEL | RB_DDC_SETUP_TIME_LIMIT_MASK);
+        setup |= RB_DDC_SETUP_ENABLE | (24u << RB_DDC_SETUP_TIME_LIMIT_SHIFT);
+        regs[dwSetup] = setup;
+
+        /* Single WRITE transaction: START + 2 payload bytes (regOff, val) + STOP. */
+        regs[dwX0]   = rb_ddc_xact_word(0, 2u, 1, 1, 1);
+        regs[dwData] = rb_ddc_data_write_word((uint8_t)((uint32_t)addr7 << 1), 1, 0u);
+        regs[dwData] = rb_ddc_data_write_word(regOff, 0, 0u);
+        regs[dwData] = rb_ddc_data_write_word(val, 0, 0u);
+
+        regs[dwCtrl] = rb_ddc_ctrl_word(ddcIdx, 1u, 0, 1);
+        regs[dwCtrl] = rb_ddc_ctrl_word(ddcIdx, 1u, 0, 0);
+        regs[dwCtrl] = rb_ddc_ctrl_word(ddcIdx, 1u, 1, 0);
+
+        enum rb_ddc_status cls = RB_DDC_ST_BUSY;
+        unsigned tries = RB_DDC_POLL_TRIES;
+        while (tries--) {
+            IODelay(RB_DDC_POLL_US);
+            cls = rb_ddc_classify_status(regs[dwStat]);
+            if (cls != RB_DDC_ST_BUSY) { break; }
+        }
+        ok = (cls == RB_DDC_ST_OK);
+    } while (0);
+
+    if ((regs[dwStat] & RB_DDC_STAT_SW_STATUS_MASK) == RB_DDC_STAT_USED_BY_SW) {
+        regs[dwCtrl] = rb_ddc_ctrl_word(ddcIdx, 1u, 0, 1) | RB_DDC_CTRL_SOFT_RESET;
+    } else {
+        regs[dwCtrl] = rb_ddc_ctrl_word(ddcIdx, 1u, 0, 1);
+    }
+    regs[dwSetup] = regs[dwSetup] & ~RB_DDC_SETUP_ENABLE;
+
+    uint32_t arbDone = regs[dwArb];
+    arbDone &= ~RB_DDC_ARB_SW_USE_REQ;
+    arbDone |= RB_DDC_ARB_SW_DONE_USING;
+    regs[dwArb] = arbDone;
+
+    if (pwrCtrl0 & RB_DDC_DIO_I2C_LIGHT_SLEEP_FRC) {
+        regs[dwPwrCtrl] = pwrCtrl0;
+    }
+    return ok;
+}
+
 bool RBAMDFramebuffer::ddcReadEdid(uint32_t ddcIdx, uint32_t block)
 {
     ddcAttempts++;
@@ -257,16 +363,24 @@ void RBAMDFramebuffer::extProbeNow(bool allowBusRead)
         return;
     }
 
-    /* Priority 1: Direct HDMI on HPD1 -> DDC2 (ddcIdx = 1). */
-    if (mask & (1u << 1)) {
-        if (ddcReadEdid(1u, 0u)) {
+    /* Stage 7D: Use board-discovered HDMI/DP HPD & DDC/AUX indices from
+     * ATOMBIOS (published by RembrandtGPUPeer), falling back to IdeaPad
+     * defaults (HDMI=HPD1/DDC2, USB-C DP=HPD2/AUX2). */
+    const uint32_t hdmiHpd = ddcPciPropU32(pci, "RBGPUHdmiHpd", 1u);
+    const uint32_t hdmiDdc = ddcPciPropU32(pci, "RBGPUHdmiDdc", 1u);
+    const uint32_t dpHpd   = ddcPciPropU32(pci, "RBGPUDpHpd",   2u);
+    const uint32_t dpAux   = ddcPciPropU32(pci, "RBGPUDpAux",   2u);
+
+    /* Priority 1: Direct HDMI on board's HDMI HPD -> DDC. */
+    if (hdmiHpd < 6u && hdmiDdc < RB_DDC_COUNT && (mask & (1u << hdmiHpd))) {
+        if (ddcReadEdid(hdmiDdc, 0u)) {
             extLastHpdMask = mask;
             return;
         }
     }
 
-    /* Priority 2: USB-C DP on HPD2 -> AUX2 I2C-over-AUX EDID. */
-    if ((mask & (1u << 2)) && auxEdidRead(2u, 0u)) {
+    /* Priority 2: USB-C / external DP on board's DP HPD -> AUX I2C-over-AUX EDID. */
+    if (dpHpd < 6u && dpAux < 5u && (mask & (1u << dpHpd)) && auxEdidRead(dpAux, 0u)) {
         struct rb_edid_summary sum;
         if (rb_edid_parse_summary(auxEdidData, auxEdidBytes, &sum)) {
             memcpy(ddcEdidData, auxEdidData, 128u);

@@ -179,6 +179,10 @@ void RBAMDFramebuffer::curProgramAttrs(bool enable)
 
     curCtlLive     = newCtl;
     curCnvcCtlLive = newCnvc;
+    if (hdmiMirrorOn) {
+        hdmiMirrorCursorAttrs(curMcAddr, rb_cur_encode_size(curImgW, curImgH),
+                              RB_CUR_SETTINGS_DEFAULT, newCtl, newCnvc);
+    }
 }
 
 IOReturn RBAMDFramebuffer::setCursorImage(void *cursorImage)
@@ -275,5 +279,8 @@ IOReturn RBAMDFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
     curCtlLive     = newCtl;
     curCnvcCtlLive = newCnvc;
     curPosLive     = pr.reg_pos;
+    if (hdmiMirrorOn) {
+        hdmiMirrorCursorPos(newCtl, pr.reg_pos, pr.reg_hot, pr.reg_dst_off, newCnvc);
+    }
     return kIOReturnSuccess;
 }

@@ -8,6 +8,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#include "rb_autoboost.h"
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -22,6 +23,11 @@
 
 static const char *kSockPath = "/var/run/macrdna2.sock";
 static volatile sig_atomic_t g_stop = 0;
+
+/* Stage 7C: Load-adaptive Smart Auto-Boost state (rb_autoboost.h). */
+static struct rb_autoboost_ctx g_abCtx;
+static uint32_t g_abEnabled = 0;
+static uint32_t g_abTargetW = RB_AUTOBOOST_DEFAULT_W;
 
 static void onSignal(int sig)
 {
@@ -86,6 +92,12 @@ static NSDictionary *collectSnapshot(io_service_t peer, io_service_t fb)
     r[@"ok"]        = @YES;
     r[@"peerFound"] = @(peer != IO_OBJECT_NULL);
     r[@"fbFound"]   = @(fb != IO_OBJECT_NULL);
+    r[@"autoboost_on"]       = @(g_abEnabled);
+    r[@"autoboost_state"]    = @(g_abCtx.state);
+    r[@"autoboost_target_w"] = @(g_abTargetW);
+    r[@"autoboost_active_w"] = @(g_abCtx.active_w);
+    r[@"autoboost_triggers"] = @(g_abCtx.triggers);
+    r[@"autoboost_thermal"]  = @(g_abCtx.thermal_trips);
 
     if (diag) {
         NSArray<NSString *> *keys = @[
@@ -173,6 +185,14 @@ static NSDictionary *collectSnapshot(io_service_t peer, io_service_t fb)
         r[@"ext_mfg"]         = fbStr(fb, CFSTR("RBFBExtMfg"));
         r[@"ext_monitor_name"]= fbStr(fb, CFSTR("RBFBExtMonitorName"));
         r[@"ddc_refuse"]      = @(fbNum(fb, CFSTR("RBFBDdcRefuse"), 0));
+        r[@"hdmi_armed"]      = @(fbNum(fb, CFSTR("RBFBHdmiArmed"), 0));
+        r[@"hdmi_active"]     = @(fbNum(fb, CFSTR("RBFBHdmiActive"), 0));
+        r[@"hdmi_mode"]       = @(fbNum(fb, CFSTR("RBFBHdmiMode"), 0));
+        r[@"hdmi_refuse"]     = @(fbNum(fb, CFSTR("RBFBHdmiRefuse"), 0));
+        r[@"hdmi_step"]       = @(fbNum(fb, CFSTR("RBFBHdmiStep"), 0));
+        r[@"hdmi_active_w"]   = @(fbNum(fb, CFSTR("RBFBHdmiActiveWidth"), 0));
+        r[@"hdmi_active_h"]   = @(fbNum(fb, CFSTR("RBFBHdmiActiveHeight"), 0));
+        r[@"hdmi_active_hz"]  = @(fbNum(fb, CFSTR("RBFBHdmiActiveHz"), 0));
     }
     return r;
 }
@@ -531,6 +551,58 @@ static NSData *handleLine(NSString *line)
                 }
             }
         }
+    } else if ([cmd isEqualToString:@"AUTOBOOST"]) {
+        if (toks.count < 2) {
+            resp = errLine(@"arg_required");
+        } else {
+            long en = [toks[1] integerValue];
+            if (en != 0 && en != 1) {
+                resp = errLine(@"bad_bool");
+            } else {
+                g_abEnabled = (uint32_t)en;
+                if (toks.count >= 3) {
+                    long w = [toks[2] integerValue];
+                    if (w >= (long)RB_AUTOBOOST_MIN_W && w <= (long)RB_AUTOBOOST_MAX_W) {
+                        g_abTargetW = (uint32_t)w;
+                    }
+                }
+                if (!g_abEnabled && (g_abCtx.state == RB_AUTOBOOST_BOOST ||
+                                     g_abCtx.state == RB_AUTOBOOST_THERMAL) && peer) {
+                    uint32_t restW = g_abCtx.saved_valid && g_abCtx.saved_stapm_w >= 15u
+                                   ? g_abCtx.saved_stapm_w : 25u;
+                    uint64_t packed = (uint64_t)restW & 0xFFFFu;
+                    (void)IORegistryEntrySetCFProperties(
+                        peer, (__bridge CFDictionaryRef)@{ @"RBGPUSmuPowerLimits": @(packed) });
+                    if (g_abCtx.saved_valid) {
+                        (void)IORegistryEntrySetCFProperties(
+                            peer, (__bridge CFDictionaryRef)@{ @"RBGPUKickUs": @(g_abCtx.saved_kick_us) });
+                    }
+                }
+                if (!g_abEnabled) {
+                    g_abCtx.state = RB_AUTOBOOST_IDLE;
+                    g_abCtx.active_w = 0;
+                    g_abCtx.busy_ticks = 0;
+                    g_abCtx.idle_ticks = 0;
+                }
+                resp = jsonLine(collectSnapshot(peer, fb));
+            }
+        }
+    } else if ([cmd isEqualToString:@"HDMI_MODE"]) {
+        if (!fb) {
+            resp = errLine(@"no_fb");
+        } else if (toks.count < 2) {
+            resp = errLine(@"arg_required");
+        } else {
+            long m = [toks[1] integerValue];
+            if (m < 0 || m > 5) {
+                resp = errLine(@"bad_hdmi_mode");
+            } else {
+                (void)IORegistryEntrySetCFProperties(
+                    fb, (__bridge CFDictionaryRef)@{ @"RBFBExtHdmiMode": @(m) });
+                usleep(120000);
+                resp = jsonLine(collectSnapshot(peer, fb));
+            }
+        }
     } else if ([cmd isEqualToString:@"EXT_PROBE"]) {
         if (!fb) {
             resp = errLine(@"no_fb");
@@ -620,9 +692,80 @@ static void checkDeepDisplaySleep(void)
     IOObjectRelease(peer);
 }
 
+static void stepAutoBoost(void)
+{
+    if (!g_abEnabled) { return; }
+
+    io_service_t peer = IOServiceGetMatchingService(
+        kIOMainPortDefault, IOServiceMatching("RembrandtGPUPeer"));
+    if (!peer) { return; }
+    io_service_t fb = IOServiceGetMatchingService(
+        kIOMainPortDefault, IOServiceMatching("RBAMDFramebuffer"));
+
+    int dispOn = fb ? (int)fbNum(fb, CFSTR("RBFBDispPowerOn"), 1) : 1;
+    if (fb) { IOObjectRelease(fb); }
+
+    /* Trigger a lightweight live SMU 13 telemetry poll only while display is awake. */
+    if (dispOn) {
+        (void)IORegistryEntrySetCFProperties(
+            peer, (__bridge CFDictionaryRef)@{ @"RBGPUSmuPoll": @1 });
+        usleep(35000);
+    }
+
+    NSDictionary *d = readPeerDiag(peer);
+    if (!d) {
+        IOObjectRelease(peer);
+        return;
+    }
+
+    struct rb_autoboost_input in;
+    in.enabled      = g_abEnabled;
+    in.disp_on      = dispOn ? 1u : 0u;
+    in.gfx_act_cpct = (uint32_t)diagNum(d, @"smu_gfx_act_cpct", 0);
+    in.vcn_act_cpct = (uint32_t)diagNum(d, @"smu_uvd_act_cpct", 0);
+    in.gfx_temp_cc  = (uint32_t)diagNum(d, @"smu_gfx_temp_cc", 0);
+    in.soc_temp_cc  = (uint32_t)diagNum(d, @"smu_soc_temp_cc", 0);
+    in.stapm_opn_w  = (uint32_t)diagNum(d, @"smu_stapm_opn_w", 54);
+    in.target_w     = g_abTargetW;
+
+    uint32_t prevState = g_abCtx.state;
+    struct rb_autoboost_out out;
+    if (rb_autoboost_step(&g_abCtx, &in, &out) == 0) {
+        if (out.action == RB_AUTOBOOST_ACT_BOOST) {
+            if (prevState == RB_AUTOBOOST_IDLE) {
+                long curW = diagNum(d, @"smu_stapm_w", 25);
+                if (curW < 15 || curW > 54) { curW = 25; }
+                g_abCtx.saved_stapm_w = (uint32_t)curW;
+                g_abCtx.saved_kick_us = (uint32_t)diagNum(d, @"kick_us", 0);
+                g_abCtx.saved_valid   = 1u;
+            }
+            uint64_t packed = (uint64_t)out.watts & 0xFFFFu;
+            (void)IORegistryEntrySetCFProperties(
+                peer, (__bridge CFDictionaryRef)@{ @"RBGPUSmuPowerLimits": @(packed) });
+            if (out.kick_us >= 50u && out.kick_us <= 5000u) {
+                (void)IORegistryEntrySetCFProperties(
+                    peer, (__bridge CFDictionaryRef)@{ @"RBGPUKickUs": @(out.kick_us) });
+            }
+        } else if (out.action == RB_AUTOBOOST_ACT_THERMAL) {
+            uint64_t packed = (uint64_t)out.watts & 0xFFFFu;
+            (void)IORegistryEntrySetCFProperties(
+                peer, (__bridge CFDictionaryRef)@{ @"RBGPUSmuPowerLimits": @(packed) });
+        } else if (out.action == RB_AUTOBOOST_ACT_RESTORE && g_abCtx.saved_valid) {
+            uint64_t packed = (uint64_t)g_abCtx.saved_stapm_w & 0xFFFFu;
+            (void)IORegistryEntrySetCFProperties(
+                peer, (__bridge CFDictionaryRef)@{ @"RBGPUSmuPowerLimits": @(packed) });
+            (void)IORegistryEntrySetCFProperties(
+                peer, (__bridge CFDictionaryRef)@{ @"RBGPUKickUs": @(g_abCtx.saved_kick_us) });
+            g_abCtx.saved_valid = 0u;
+        }
+    }
+    IOObjectRelease(peer);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc; (void)argv;
+    rb_autoboost_init(&g_abCtx);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, onSignal);
     signal(SIGINT, onSignal);
@@ -664,7 +807,10 @@ int main(int argc, char **argv)
             break;
         }
         if (pr == 0) {
-            @autoreleasepool { checkDeepDisplaySleep(); }
+            @autoreleasepool {
+                checkDeepDisplaySleep();
+                stepAutoBoost();
+            }
             continue;
         }
         int cfd = accept(sfd, NULL, NULL);

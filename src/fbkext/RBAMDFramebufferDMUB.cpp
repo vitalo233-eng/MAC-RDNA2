@@ -490,7 +490,17 @@ bool RBAMDFramebuffer::dmubSetup(void)
     }
 
     dmubRingOff = rb_dmub_ring_fb_off(&loc, &best);
-    if (!dmubSelect((uint32_t)best.win)) {
+    /* Stage 7A: When INBOX1_BASE is outside Region 3 (0x80000000 = REGION4 on
+     * Rembrandt UEFI GOP), automatically select REGION4 (win 7) if it resolved
+     * and mapped cleanly so DMUB commands actually reach DMCUB instead of
+     * landing in unused CW4. */
+    uint32_t initWin = (uint32_t)best.win;
+    if (dmubInboxInR3 == 0u &&
+        dmubCand[RB_DMUB_WINSEL_REGION4].refuse == RB_DMUB_LOC_OK &&
+        dmubCand[RB_DMUB_WINSEL_REGION4].mem != nullptr) {
+        initWin = RB_DMUB_WINSEL_REGION4;
+    }
+    if (!dmubSelect(initWin)) {
         dmubLocRefuse = RB_DMUB_LOC_NO_WINDOW;
         return false;
     }
@@ -1128,7 +1138,7 @@ void RBAMDFramebuffer::dmubScan(void)
  * and did nothing must not read alike, which is the whole shape of 2zj. */
 uint32_t RBAMDFramebuffer::dmubPush(const uint8_t *cmd)
 {
-    if (!dmubBlArmed) { dmubSendsRefused++; return dmubSendRefuse = 1; }
+    if (!dmubBlArmed && !hdmiArmed) { dmubSendsRefused++; return dmubSendRefuse = 1; }
     if (!dmubRing || !blRegs || dmubCap == 0u) {
         dmubSendsRefused++; return dmubSendRefuse = 2;
     }
